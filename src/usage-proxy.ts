@@ -24,6 +24,7 @@ import https from "https";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { SUPERVISED_ENV } from "./proxy-supervisor.js";
 
 const UPSTREAM_HOST = "api.anthropic.com";
 
@@ -163,6 +164,7 @@ export interface ProxyHandle {
   server: http.Server;
   port: number;
   close: () => void;
+  stats: () => { requests: number; upstreamErrors: number };
 }
 
 export function startUsageProxy(opts?: {
@@ -173,43 +175,104 @@ export function startUsageProxy(opts?: {
   const port = opts?.port ?? DEFAULT_PROXY_PORT;
   const log = opts?.log ?? (() => {});
 
+  let requests = 0;
+  let upstreamErrors = 0;
+
+  // Nothing that happens inside one request may take the proxy down for every
+  // other terminal: every stream gets an error listener (an unhandled stream
+  // 'error' event throws), and the parts that can throw synchronously are
+  // wrapped. Only messages are logged, never headers or error objects.
   const server = http.createServer((req, res) => {
+    requests++;
+    // Once the response has started, appending an error text would corrupt
+    // the stream the client is reading; close the connection instead.
+    const fail = () => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      try {
+        res.writeHead(502, { "content-type": "text/plain" });
+        res.end("claudelink usage-proxy: upstream error");
+      } catch {
+        res.destroy();
+      }
+    };
+    let upstreamReq: http.ClientRequest | undefined;
+    res.on("error", () => upstreamReq?.destroy());
+    // A client that cancels mid-stream closes only the response ('aborted'
+    // is not emitted once the request body is complete). Without this the
+    // upstream socket would stay open, one per cancelled request.
+    res.on("close", () => {
+      if (!res.writableFinished) upstreamReq?.destroy();
+    });
     // Forward request headers verbatim (auth included) — never inspected/logged.
     const fwdHeaders = { ...req.headers, host: UPSTREAM_HOST };
-    const upstreamReq = https.request(
-      {
-        hostname: UPSTREAM_HOST,
-        port: 443,
-        path: req.url,
-        method: req.method,
-        headers: fwdHeaders,
-      },
-      (upRes) => {
-        const rec = buildQuotaRecord(upRes.headers, Date.now());
-        if (rec) {
-          writeQuotaAtomic(rec);
-          opts?.onCapture?.(rec);
-          const bindLabel = rec.binding ? ` (binding: ${rec.binding})` : "";
-          log(`captured quota on ${req.url} → status ${upRes.statusCode}${bindLabel}`);
+    let up: http.ClientRequest;
+    try {
+      up = upstreamReq = https.request(
+        {
+          hostname: UPSTREAM_HOST,
+          port: 443,
+          path: req.url,
+          method: req.method,
+          headers: fwdHeaders,
+        },
+        (upRes) => {
+          upRes.on("error", (e) => {
+            log(`upstream response error on ${req.url}: ${e.message}`);
+            res.destroy();
+          });
+          try {
+            const rec = buildQuotaRecord(upRes.headers, Date.now());
+            if (rec) {
+              writeQuotaAtomic(rec);
+              opts?.onCapture?.(rec);
+              const bindLabel = rec.binding ? ` (binding: ${rec.binding})` : "";
+              log(`captured quota on ${req.url} → status ${upRes.statusCode}${bindLabel}`);
+            }
+          } catch {
+            /* fail-open: metering must never disturb the request */
+          }
+          // Transparent passthrough of status + all response headers + body.
+          try {
+            res.writeHead(upRes.statusCode || 502, upRes.headers);
+          } catch (e: any) {
+            log(`could not pass the response on for ${req.url}: ${e?.message ?? String(e)}`);
+            upRes.resume();
+            fail();
+            return;
+          }
+          upRes.pipe(res);
         }
-        // Transparent passthrough of status + all response headers + body.
-        res.writeHead(upRes.statusCode || 502, upRes.headers);
-        upRes.pipe(res);
-      }
-    );
+      );
+    } catch (e: any) {
+      upstreamErrors++;
+      log(`could not start the upstream request for ${req.url}: ${e?.message ?? String(e)}`);
+      req.resume();
+      fail();
+      return;
+    }
 
-    upstreamReq.on("error", (e) => {
+    up.on("error", (e) => {
+      upstreamErrors++;
       log(`upstream error on ${req.url}: ${e.message}`);
-      if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
-      res.end("claudelink usage-proxy: upstream error");
+      fail();
     });
 
     // Don't leak sockets if the client (Claude Code) hangs up mid-request.
-    const abort = () => upstreamReq.destroy();
+    const abort = () => up.destroy();
     req.on("aborted", abort);
     req.on("error", abort);
 
-    req.pipe(upstreamReq);
+    req.pipe(up);
+  });
+
+  // A broken client connection must not become an uncaught error.
+  server.on("clientError", (_e, socket) => {
+    try {
+      socket.destroy();
+    } catch {}
   });
 
   // A listen error (e.g. port in use) should reject, not crash the process.
@@ -222,40 +285,105 @@ export function startUsageProxy(opts?: {
         server,
         port,
         close: () => server.close(),
+        stats: () => ({ requests, upstreamErrors }),
       });
     });
   });
 }
 
-// Runnable entry: `node dist/usage-proxy.js [port]`. Used by the detached spawn
-// from `claudelink usage --on`. Writes a lockfile so --off/--status can find it.
+// The lock names the process that owns the port. Under launchd a dying
+// process and its replacement can overlap for a moment, so a process only
+// removes the lock while it still names itself; otherwise it would delete its
+// successor's lock and `claude-metered` would refuse with the proxy up.
+export function removeLockIfOwned(lockPath: string, pid: number): boolean {
+  try {
+    const raw = JSON.parse(fs.readFileSync(lockPath, "utf-8"));
+    if (Number(raw?.pid) !== pid) return false;
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function writeLockAtomic(lockPath: string, rec: { pid: number; port: number; startedAt: string }): void {
+  const tmp = `${lockPath}.${rec.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(rec, null, 2) + "\n");
+  fs.renameSync(tmp, lockPath);
+}
+
+export const HEARTBEAT_MS = 60 * 60 * 1000;
+
+// Runnable entry: `node dist/usage-proxy.js [port]`. Started by `claudelink
+// usage --on`, under launchd on macOS, as a detached process elsewhere.
+// Every way it can end leaves a line in the log: a signal by name, an
+// uncaught error with its stack, and the exit code. A SIGKILL cannot be seen
+// from inside; launchd records it (see `claudelink usage`).
 if (require.main === module) {
   const port = Number(process.argv[2]) || DEFAULT_PROXY_PORT;
+  // Override for live tests on a spare port, so they never touch the real lock.
+  const lockPath = process.env.CLAUDELINK_PROXY_LOCK || PROXY_LOCK_PATH;
+  const startedAtMs = Date.now();
   const stamp = () => new Date().toISOString();
-  const log = (msg: string) => process.stderr.write(`[${stamp()}] usage-proxy: ${msg}\n`);
+  // fs.writeSync, not process.stderr.write: the line must be on disk before
+  // process.exit, and stderr may be a pipe.
+  const log = (msg: string) => {
+    try {
+      fs.writeSync(2, `[${stamp()}] usage-proxy: ${msg}\n`);
+    } catch {}
+  };
+  const uptime = () => {
+    const m = Math.round((Date.now() - startedAtMs) / 60000);
+    return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`;
+  };
+  let handle: ProxyHandle | null = null;
+  const statsLine = () => {
+    const st = handle?.stats();
+    const rss = Math.round(process.memoryUsage().rss / 1048576);
+    return `uptime ${uptime()}, ${st?.requests ?? 0} requests, ${st?.upstreamErrors ?? 0} upstream errors, rss ${rss} MB`;
+  };
+  let exiting = false;
+  const finish = (why: string, code: number) => {
+    if (exiting) return;
+    exiting = true;
+    log(`stopping: ${why} (${statsLine()})`);
+    removeLockIfOwned(lockPath, process.pid);
+    process.exit(code);
+  };
+
+  process.on("uncaughtException", (e: any) => {
+    log(`uncaught error: ${e?.stack ?? e?.message ?? String(e)}`);
+    finish("uncaught error", 1);
+  });
+  process.on("unhandledRejection", (e: any) => {
+    log(`unhandled rejection: ${e?.stack ?? e?.message ?? String(e)}`);
+    finish("unhandled rejection", 1);
+  });
+  process.on("exit", (code) => log(`exited with code ${code}`));
+
+  const supervisor = process.env[SUPERVISED_ENV] || "none";
+  log(`starting: pid ${process.pid}, parent ${process.ppid}, node ${process.version}, supervisor ${supervisor}`);
 
   startUsageProxy({ port, log }).then(
-    () => {
+    (h) => {
+      handle = h;
       try {
         if (!fs.existsSync(NEXUS_DIR)) fs.mkdirSync(NEXUS_DIR, { recursive: true });
-        fs.writeFileSync(
-          PROXY_LOCK_PATH,
-          JSON.stringify({ pid: process.pid, port, startedAt: stamp() }, null, 2) + "\n"
-        );
+        writeLockAtomic(lockPath, { pid: process.pid, port, startedAt: stamp() });
       } catch {
         /* non-fatal */
       }
-      const cleanup = () => {
-        try {
-          fs.unlinkSync(PROXY_LOCK_PATH);
-        } catch {}
-        process.exit(0);
-      };
-      process.on("SIGTERM", cleanup);
-      process.on("SIGINT", cleanup);
+      for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
+        process.on(sig, () => finish(`received ${sig}`, 0));
+      }
+      const beat = setInterval(() => {
+        h.server.getConnections((_e, n) => log(`alive: ${statsLine()}, ${n ?? "?"} open connections`));
+      }, HEARTBEAT_MS);
+      beat.unref();
     },
     (e: any) => {
       log(`failed to start: ${e?.message ?? String(e)}`);
+      exiting = true;
       process.exit(1);
     }
   );

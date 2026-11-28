@@ -8,8 +8,23 @@ import {
   PROXY_LOCK_PATH,
   quotaFreshness,
   DEFAULT_PROXY_PORT,
+  removeLockIfOwned,
   type QuotaRecord,
 } from "./usage-proxy.js";
+import {
+  defaultSupervisorEnv,
+  supervisionSupported,
+  agentState,
+  agentInstalled,
+  agentPathProblem,
+  agentPlistPath,
+  installAgent,
+  removeAgent,
+  parseAgentProgram,
+  stableNodePath,
+  lastStartFailure,
+  type SupervisorEnv,
+} from "./proxy-supervisor.js";
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 
@@ -959,11 +974,9 @@ function runningProxy(): ProxyLock | null {
   const lock = readProxyLock();
   if (lock && pidAlive(lock.pid)) return lock;
   // stale lock — clean it up so --on can restart cleanly
-  if (lock) {
-    try {
-      fs.unlinkSync(PROXY_LOCK_PATH);
-    } catch {}
-  }
+  // Only if it still names the dead pid: a restarted proxy may have just
+  // written its own lock.
+  if (lock) removeLockIfOwned(PROXY_LOCK_PATH, lock.pid);
   return null;
 }
 
@@ -993,22 +1006,60 @@ function printWiringHelp(port: number) {
 `);
 }
 
+function sleepMs(ms: number) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// Only ever signal a process that really is our proxy: the lock could name a
+// pid that has since been reused by something else.
+function isUsageProxyPid(pid: number): boolean {
+  try {
+    const { execFileSync } = require("child_process");
+    const cmd: string = execFileSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf-8" });
+    const c = cmd.trim();
+    // This package's own proxy file (paths may contain spaces), or any
+    // `node .../usage-proxy.js [port]` (an older install of the package).
+    return c.includes(path.join(__dirname, "usage-proxy.js")) || /^\S*node\S*\s+\S*usage-proxy\.js(\s+\d+)?$/.test(c);
+  } catch {
+    return false;
+  }
+}
+
+function waitFor(cond: () => boolean, ms: number): boolean {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cond()) return true;
+    sleepMs(200);
+  }
+  return cond();
+}
+
 function usageOn(port: number) {
+  const proxyPath = path.join(__dirname, "usage-proxy.js");
+  if (!fs.existsSync(proxyPath)) {
+    console.log(`  Could not find the proxy at ${proxyPath}. Run 'npm run build' first.`);
+    return;
+  }
+  if (!fs.existsSync(NEXUS_DIR)) fs.mkdirSync(NEXUS_DIR, { recursive: true });
+  const logPath = path.join(NEXUS_DIR, "quota-proxy.log");
+
+  if (supervisionSupported()) return usageOnSupervised(port, proxyPath, logPath, defaultSupervisorEnv());
+
   const existing = runningProxy();
   if (existing) {
     console.log(`  Usage meter proxy already running (pid ${existing.pid}, port ${existing.port}).`);
     printWiringHelp(existing.port);
     return;
   }
+  const pid = spawnDetachedProxy(proxyPath, port, logPath);
+  console.log(`  Usage meter proxy started (pid ${pid}, port ${port}).`);
+  console.log(`  It does not restart by itself on this system. If it stops, run this command again.`);
+  console.log(`  Log: ${logPath}`);
+  console.log(`  Data: ${QUOTA_PATH} (localhost-only; never leaves this machine)`);
+  printWiringHelp(port);
+}
 
-  const proxyPath = path.join(__dirname, "usage-proxy.js");
-  if (!fs.existsSync(proxyPath)) {
-    console.log(`  Could not find the proxy at ${proxyPath}. Run 'npm run build' first.`);
-    return;
-  }
-
-  if (!fs.existsSync(NEXUS_DIR)) fs.mkdirSync(NEXUS_DIR, { recursive: true });
-  const logPath = path.join(NEXUS_DIR, "quota-proxy.log");
+function spawnDetachedProxy(proxyPath: string, port: number, logPath: string): number | undefined {
   const out = fs.openSync(logPath, "a");
   const { spawn } = require("child_process");
   const child = spawn(process.execPath, [proxyPath, String(port)], {
@@ -1016,20 +1067,106 @@ function usageOn(port: number) {
     stdio: ["ignore", out, out],
   });
   child.unref();
+  return child.pid;
+}
 
-  console.log(`  Usage meter proxy started (pid ${child.pid}, port ${port}).`);
+// macOS: the proxy runs under a per-user launch agent that restarts it within
+// seconds if it stops and starts it again at login.
+function usageOnSupervised(port: number, proxyPath: string, logPath: string, env: SupervisorEnv) {
+  const spec = { nodePath: stableNodePath(process.execPath), proxyPath, port, logPath };
+  const state = agentState(env);
+  const existing = runningProxy();
+
+  // Already supervised with the same program and port: nothing to do.
+  if (state.loaded && existing && state.pid === existing.pid) {
+    let same = false;
+    try {
+      const prog = parseAgentProgram(fs.readFileSync(agentPlistPath(env), "utf-8"));
+      same = !!prog && prog.nodePath === spec.nodePath && prog.proxyPath === spec.proxyPath && prog.port === port;
+    } catch {}
+    if (same) {
+      console.log(`  Usage meter proxy already running (pid ${existing.pid}, port ${existing.port}), restarts by itself.`);
+      printWiringHelp(existing.port);
+      return;
+    }
+  }
+
+  // A proxy started the old way (no supervisor) holds the port. Stop it first,
+  // or launchd would keep restarting a copy that cannot bind.
+  if (existing && existing.pid !== state.pid) {
+    if (!isUsageProxyPid(existing.pid)) {
+      console.log(`  The lock names pid ${existing.pid}, which is not the usage proxy. Not touching it.`);
+      console.log(`  Remove ${PROXY_LOCK_PATH} if no proxy is running, then run this command again.`);
+      return;
+    }
+    console.log(`  Replacing the unsupervised proxy (pid ${existing.pid}) with one that restarts by itself.`);
+    try {
+      process.kill(existing.pid, "SIGTERM");
+    } catch {}
+    if (!waitFor(() => !pidAlive(existing.pid), 5000)) {
+      console.log(`  pid ${existing.pid} did not stop within 5 seconds. Nothing changed; try again.`);
+      return;
+    }
+  }
+
+  const r = installAgent(env, spec);
+  if (!r.ok) {
+    // Never leave the terminals without a proxy: the old one may already be
+    // stopped at this point. Fall back to a plain background process.
+    console.log(`  Could not install the launch agent: ${r.error}`);
+    removeAgent(env);
+    const still = runningProxy();
+    if (still) {
+      console.log(`  The proxy is still running (pid ${still.pid}), without restart protection.`);
+    } else {
+      const pid = spawnDetachedProxy(proxyPath, port, logPath);
+      console.log(`  Started the proxy as a plain background process instead (pid ${pid}, port ${port}).`);
+      console.log(`  It does not restart by itself. Run this command again from a logged-in desktop session to fix that.`);
+    }
+    return;
+  }
+  const up = waitFor(() => {
+    const st = agentState(env);
+    const lock = readProxyLock();
+    return !!st.pid && !!lock && lock.pid === st.pid;
+  }, 8000);
+  const st = agentState(env);
+  if (up) {
+    console.log(`  Usage meter proxy started (pid ${st.pid}, port ${port}).`);
+  } else {
+    console.log(`  Launch agent installed, but the proxy did not report ready within 8 seconds. Check ${logPath}.`);
+  }
+  console.log(`  It restarts by itself if it stops, and starts again when you log in.`);
+  console.log(`  Launch agent: ${agentPlistPath(env)}`);
   console.log(`  Log: ${logPath}`);
   console.log(`  Data: ${QUOTA_PATH} (localhost-only; never leaves this machine)`);
   printWiringHelp(port);
 }
 
 function usageOff() {
+  // The launch agent goes first: while it is loaded, launchd restarts a
+  // stopped proxy within seconds.
+  let removed = false;
+  if (supervisionSupported()) {
+    const env = defaultSupervisorEnv();
+    const r = removeAgent(env);
+    if (r.stillLoaded) {
+      console.log(`  Could not unload the launch agent: ${r.error}`);
+      console.log(`  The proxy is still running and launchd would restart it. Nothing was stopped.`);
+      return;
+    }
+    removed = r.wasInstalled;
+    if (removed) console.log(`  Removed the launch agent (${agentPlistPath(env)}).`);
+  }
   const lock = readProxyLock();
-  if (!lock) {
-    console.log("  Usage meter proxy is not running.");
+  if (lock && pidAlive(lock.pid) && !isUsageProxyPid(lock.pid)) {
+    // Alive but not recognisably the proxy (or ps is unavailable): do not
+    // signal it, and keep the lock so nothing starts a second copy.
+    console.log(`  The lock names pid ${lock.pid}, which is running but could not be confirmed as the proxy.`);
+    console.log(`  Not stopping it. If it is the proxy, stop it with: kill ${lock.pid}`);
     return;
   }
-  if (pidAlive(lock.pid)) {
+  if (lock && pidAlive(lock.pid)) {
     try {
       process.kill(lock.pid, "SIGTERM");
       console.log(`  Stopped usage meter proxy (pid ${lock.pid}).`);
@@ -1037,8 +1174,13 @@ function usageOff() {
       console.log(`  Could not stop pid ${lock.pid}: ${e?.message ?? e}`);
       return;
     }
+  } else if (lock) {
+    console.log("  Cleaned up a stale proxy lock.");
+  } else if (!removed) {
+    console.log("  Usage meter proxy is not running.");
+    return;
   } else {
-    console.log("  Usage meter proxy was not running (cleaned up stale lock).");
+    console.log("  Usage meter proxy stopped.");
   }
   try {
     fs.unlinkSync(PROXY_LOCK_PATH);
@@ -1072,6 +1214,24 @@ function usageStatus() {
       ? `  Proxy:   RUNNING (pid ${running.pid}, port ${running.port})`
       : `  Proxy:   stopped   (start with: claudelink usage --on)`
   );
+  if (supervisionSupported()) {
+    const env = defaultSupervisorEnv();
+    if (agentInstalled(env)) {
+      const st = agentState(env);
+      const bits = [st.loaded ? "restarts by itself (launch agent)" : "launch agent installed but not loaded; run: claudelink usage --on"];
+      if (st.runs != null && st.runs > 1) bits.push(`started ${st.runs} times since it was loaded`);
+      if (st.lastExit && st.lastExit !== "(never exited)") bits.push(`last exit: ${st.lastExit}`);
+      console.log(`  Restart: ${bits.join(", ")}`);
+      const problem = agentPathProblem(env);
+      if (problem) console.log(`  WARNING: ${problem}. Run: claudelink usage --on`);
+      if (st.loaded && !running) {
+        const why = lastStartFailure(path.join(NEXUS_DIR, "quota-proxy.log"));
+        if (why) console.log(`  WARNING: the proxy keeps failing to start. Last log line: ${why}`);
+      }
+    } else if (running) {
+      console.log(`  Restart: none. If it stops, metered terminals lose the API. Run: claudelink usage --on`);
+    }
+  }
 
   let rec: QuotaRecord | null = null;
   try {

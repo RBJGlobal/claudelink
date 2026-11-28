@@ -497,14 +497,18 @@ claude-metered --resume <session-id>     # or: claude-metered --continue  (most 
 
 The conversation picks up exactly where it was. Re-register the agent on the mesh afterward if it doesn't do so on its own.
 
-**Which terminals to meter.** One is enough, because the quota is per account, not per terminal. Pick your **busiest** one. The meter only updates when a metered terminal sends a request, so a terminal that sits idle for an hour leaves the tile an hour old. After 30 minutes without a fresh reading the tile dims and says so instead of passing old numbers off as current. Metering more terminals keeps it fresher. The trade-off is that every metered terminal depends on the proxy staying up; if it stops, restart it with `claudelink usage --on`.
+**Which terminals to meter.** One is enough, because the quota is per account, not per terminal. Pick your **busiest** one. The meter only updates when a metered terminal sends a request, so a terminal that sits idle for an hour leaves the tile an hour old. After 30 minutes without a fresh reading the tile dims and says so instead of passing old numbers off as current. Metering more terminals keeps it fresher. The trade-off is that every metered terminal depends on the proxy staying up.
+
+**Keeping the proxy up** *(v1.6.21+)*. On macOS, `claudelink usage --on` runs the proxy as a per-user launch agent (`~/Library/LaunchAgents/ai.claudelink.usage-proxy.plist`). If the proxy stops for any reason, launchd starts it again within seconds, and Claude Code retries the request in the meantime, so a metered terminal usually does not notice. It also starts by itself when you log in, so after a restart there is nothing to run. Running `--on` again replaces a proxy started by an older version. On other systems the proxy runs as a plain background process; if it stops, run `claudelink usage --on` again.
+
+`claudelink usage` shows whether the proxy restarts by itself, how often it has started, and how it last ended. The log (`~/.claudelink/quota-proxy.log`) has a line for every start and stop, with the signal or error that ended it, and an hourly line with uptime, request count and memory.
 
 **Security contract** — this is an auth-path component, so the rules are strict and the code is short enough to audit in one sitting:
 
 - Your auth token is **forwarded verbatim, never read, parsed, or logged**.
 - Only **response** rate-limit headers are captured — request and response bodies pass through untouched.
 - Binds to `127.0.0.1` only. Fail-open: if header parsing ever breaks, your traffic still flows.
-- **Default OFF.** No proxy process exists until you run `claudelink usage --on`.
+- **Default OFF.** No proxy process or launch agent exists until you run `claudelink usage --on`. `claudelink usage --off` removes the launch agent first, then stops the proxy.
 
 ---
 
@@ -519,7 +523,7 @@ Restarting the computer ends every agent session. Bringing ten terminals back by
 **After a restart.** Let iTerm2 reopen its windows, then from any shell:
 
 ```bash
-claudelink usage --on        # only if you use the Plan Usage meter (see below)
+claudelink usage --on        # only if you use the Plan Usage meter and are not on macOS v1.6.21+ (there it starts at login)
 claudelink restore           # preview: which session goes into which pane. Types nothing.
 claudelink restore --go      # resume them
 ```
@@ -530,7 +534,7 @@ claudelink restore --go      # resume them
 |---|---|---|
 | Plan Usage never set up | `claude --resume <id>` | Every session back, same conversation. No quota readings in the Command Center. |
 | Plan Usage set up, proxy running | `claude-metered --resume <id>` | Every session back, and each one feeds the Plan Usage tile. |
-| Plan Usage set up, proxy not running (the usual state right after a reboot) | nothing | Restore stops and tells you. Run `claudelink usage --on` and try again, or add `--plain` to resume without the meter this time. |
+| Plan Usage set up, proxy not running (after a reboot on other systems, or on versions before 1.6.21) | nothing | Restore stops and tells you. Run `claudelink usage --on` and try again, or add `--plain` to resume without the meter this time. |
 
 The third case stops on purpose: typing plain `claude` there would quietly take every terminal off the meter. A session resumed with `--plain` is not metered until you quit it and resume it with `claude-metered --resume <id>`; nothing else about the session differs. To start metering later, follow the [Plan Usage](#plan-usage-meter--see-your-subscription-quota-v160-opt-in) section (start the proxy, add the `claude-metered` function).
 
@@ -593,9 +597,9 @@ claudelink ui --stop                  # stop the Command Center
 claudelink install-hooks              # install autonomous-reply hooks (project)
 claudelink install-hooks --global     # install hooks in ~/.claude/settings.json
 claudelink install-hooks --uninstall  # remove ClaudeLink hooks
-claudelink usage --on                 # start the Plan Usage quota proxy (opt-in)
+claudelink usage --on                 # start the Plan Usage quota proxy (opt-in; on macOS it restarts by itself)
 claudelink usage                      # quota proxy status + last capture
-claudelink usage --off                # stop the quota proxy
+claudelink usage --off                # stop the quota proxy and remove its launch agent
 claudelink restore                    # preview resuming every agent after a restart
 claudelink restore --go               # resume them (iTerm2; see Fleet restore)
 claudelink restore --go --plain       # resume without the Plan Usage meter
