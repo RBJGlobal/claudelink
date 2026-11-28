@@ -795,7 +795,7 @@ export function explainSqliteLoadError(err: unknown): string | null {
     /NODE_MODULE_VERSION|compiled against a different Node\.js version/i.test(msg);
   if (!missing && !abi) return null;
   const why = missing
-    ? "ClaudeLink's SQLite driver (better-sqlite3) was installed without its native addon. npm 11.19+ skips dependency install scripts unless you allow them."
+    ? "ClaudeLink's SQLite driver (better-sqlite3) was installed without its native addon. npm 12 (and npm 11.19 or later in some setups) skips dependency install scripts unless you allow them."
     : "ClaudeLink's SQLite driver (better-sqlite3) was built for a different Node.js version than the one running now.";
   return (
     `${why}\n` +
