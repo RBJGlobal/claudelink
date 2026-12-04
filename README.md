@@ -251,8 +251,9 @@ The keystroke path matters. By simulating a real key event we route through the 
 ## Quick start
 
 ```bash
-# install + auto-configure all four supported CLIs globally
-npx claudelink init --all --global
+# install, then auto-configure all four supported CLIs globally (Node 20+)
+npm install -g claudelink --allow-scripts=better-sqlite3
+claudelink init --all --global
 
 # restart your terminals — that's it
 ```
@@ -318,15 +319,15 @@ claudelink init --goose --global
 claudelink init --all --global   # Claude + Codex + Gemini + Goose on one mesh
 ```
 
-**Per-project (mix and match):**
+**Per-project (mix and match):** needs the global install above.
 ```bash
 cd your-project
-npx claudelink init                       # Claude Code (.mcp.json + CLAUDE.md)
-npx claudelink init --codex               # Codex CLI (AGENTS.md + TOML snippet)
-npx claudelink init --gemini              # Gemini CLI (.gemini/settings.json + GEMINI.md)
-npx claudelink init --goose               # Goose (.goosehints + config snippet)
-npx claudelink init --codex --gemini      # stack flags additively
-npx claudelink init --all                 # all four clients in one project
+claudelink init                           # Claude Code (.mcp.json + CLAUDE.md)
+claudelink init --codex                   # Codex CLI (AGENTS.md + TOML snippet)
+claudelink init --gemini                  # Gemini CLI (.gemini/settings.json + GEMINI.md)
+claudelink init --goose                   # Goose (.goosehints + config snippet)
+claudelink init --codex --gemini          # stack flags additively
+claudelink init --all                     # all four clients in one project
 ```
 
 ### 3. Restart your terminals
@@ -871,7 +872,7 @@ Each CLI has its own MCP config file format. ClaudeLink writes the right one for
 
 Almost always one of three things:
 
-1. **The SQLite addon was never built.** npm 11.19+ skips install scripts by default. The server log says so and prints the fix. Reinstall with `npm install -g claudelink --allow-scripts=better-sqlite3`, then reconnect the server in your client (in Claude Code: `/mcp`, select **claudelink**, **Reconnect**).
+1. **The SQLite addon was never built.** npm 12 (and npm 11.19 or later in some setups) skips install scripts unless you allow them. The server log says so and prints the fix. Reinstall with `npm install -g claudelink --allow-scripts=better-sqlite3`, then reconnect the server in your client (in Claude Code: `/mcp`, select **claudelink**, **Reconnect**).
 2. **You switched Node versions.** With nvm, each Node version has its own global packages, so the new one may have no ClaudeLink at all. Run the install command under the new version.
 3. **An older copy is being found first.** `which -a claudelink-server` lists every copy on your `PATH`. Remove any you don't want with `npm uninstall -g claudelink` run under that copy's npm.
 
@@ -895,7 +896,7 @@ It is harmless: Claude Code still runs your prompt, and only iTerm2's status-ind
 
 You lose iTerm2's Claude-specific tab indicators. ClaudeLink's auto-nudge and auto-compact don't depend on them.
 
-### Wait, does `npx claudelink init` start any of the CLIs?
+### Wait, does `claudelink init` start any of the CLIs?
 
 **No.** `claudelink init` is a one-time setup command. It writes the appropriate config file (`.mcp.json`, `~/.codex/config.toml`, `~/.gemini/settings.json`, `~/.config/goose/config.yaml`) telling each CLI to connect to ClaudeLink on startup. After that, you never need to run it again — your daily workflow is whatever you'd normally do:
 
@@ -915,7 +916,7 @@ You do not need to restart your computer. Pick one:
 
 **Per project:** edit `.mcp.json` and remove the `claudelink` block.
 **Globally:** `claude mcp remove --scope user claudelink`
-**Reset data only:** `npx claudelink reset` (keeps config, deletes DB)
+**Reset data only:** `claudelink reset` (keeps config, deletes DB)
 **Full uninstall:**
 ```bash
 claude mcp remove --scope user claudelink
