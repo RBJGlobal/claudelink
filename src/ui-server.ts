@@ -26,7 +26,11 @@ import {
   startContextWatcher,
   ContextWatcherHandle,
   latestTurnEconomics,
+  getContextWatcherHealth,
+  ContextWatcherHealth,
+  ECON_CALL_LIMIT_MS,
 } from "./context-watcher.js";
+import { withTimeLimit } from "./line-scan.js";
 import {
   readContextWatcherSettings,
   writeContextWatcherSettings,
@@ -46,6 +50,11 @@ import { verifyHandoff } from "./compact-executor.js";
 import { buildPromptClearText } from "./prompt-clear.js";
 import { QUOTA_PATH, quotaFreshness, proxyIsRunning } from "./usage-proxy.js";
 import { isAgentAlive } from "./liveness.js";
+
+// /api/state waits at most this long for one agent's transcript read. A slower
+// read keeps going in the background (bounded by its own limit) and warms the
+// cache; the dashboard shows that agent without the fleet column this time.
+const UI_ECON_LIMIT_MS = 8_000;
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 const DEFAULT_DB_PATH = path.join(NEXUS_DIR, "nexus.db");
@@ -129,6 +138,7 @@ function listClaudelinkServers(): ServerProc[] {
   try {
     out = execFileSync("ps", ["-A", "-o", "pid=,tty=,etime=,command="], {
       encoding: "utf8",
+      timeout: 5000,
     });
   } catch {
     return [];
@@ -155,6 +165,7 @@ function isClaudelinkServerPid(pid: number): boolean {
   try {
     const out = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
       encoding: "utf8",
+      timeout: 5000,
     });
     return out.includes("claudelink-server");
   } catch {
@@ -241,7 +252,11 @@ async function enrichAgentsFleet(
       } catch {}
       let econ: Awaited<ReturnType<typeof latestTurnEconomics>>;
       try {
-        econ = await latestTurnEconomics(transcript);
+        econ = await withTimeLimit(
+          latestTurnEconomics(transcript),
+          UI_ECON_LIMIT_MS,
+          "ui-econ"
+        );
       } catch {
         econ = null;
       }
@@ -286,6 +301,7 @@ async function getState(): Promise<{
   recent_messages: any[];
   compactWatcher: { enabled: boolean; mode: string; scope: string; threshold: number };
   restartPrep: PrepStatus | null;
+  watcherHealth: ContextWatcherHealth;
 }> {
   const servers = listClaudelinkServers();
   const db = new Database(DB_PATH(), { readonly: false });
@@ -402,6 +418,7 @@ async function getState(): Promise<{
     agents: enriched,
     compactWatcher: { enabled: cw.enabled, mode: cw.mode, scope: cw.injectScope, threshold: cw.contextOccupancyThreshold },
     restartPrep,
+    watcherHealth: getContextWatcherHealth(),
     health: {
       total_agents: enriched.length,
       total_messages: totalMessages,
@@ -809,6 +826,11 @@ const HTML = String.raw`<!doctype html>
   <button id="btn-kill-all" class="danger">Kill all servers</button>
   <button id="btn-quit" class="danger">Quit UI</button>
 </header>
+<div id="watcher-stall-banner" class="disconnected-banner">
+  Auto-compact checks are stuck, so no terminal is being protected right now.
+  Restart the Command Center: run <code>claudelink ui --stop</code>, then <code>claudelink ui</code>.
+  Details are in <code>~/.claudelink/context-watcher.log</code> (search for tick-stalled).
+</div>
 <div id="disconnected-banner" class="disconnected-banner">
   Disconnected from ClaudeLink. The server isn't running.
   Start Claude Code in any terminal and it will reconnect automatically.
@@ -1097,6 +1119,21 @@ function fmtAgo(iso) {
   if (s < 86400) return Math.floor(s/3600) + "h ago";
   return Math.floor(s/86400) + "d ago";
 }
+
+// The stuck-watcher banner is driven by /api/heartbeat, not /api/state: during
+// the 2026-12-05 hang the heartbeat answered and /api/state did not.
+async function pollWatcherHealth() {
+  try {
+    const r = await fetch("/api/heartbeat", { signal: AbortSignal.timeout(5000) });
+    const hb = await r.json();
+    const wh = hb && hb.watcher;
+    $("watcher-stall-banner").classList.toggle("show", !!(wh && (wh.stalled || wh.readsFailing)));
+  } catch {
+    /* disconnected: the disconnected banner covers it */
+  }
+}
+setInterval(pollWatcherHealth, 15000);
+setTimeout(pollWatcherHealth, 1000);
 
 function render(state) {
   // restart prep: who has confirmed their handoff since the last click
@@ -2040,7 +2077,9 @@ export function startUIServer(port = 7878): http.Server {
         return send(200, FAVICON_SVG, "image/svg+xml; charset=utf-8");
       }
       if (req.method === "GET" && p === "/api/heartbeat") {
-        return send(200, { ok: true, pid: process.pid });
+        // The watcher flag rides on the heartbeat because during the
+        // 2026-12-05 hang the heartbeat still answered and /api/state did not.
+        return send(200, { ok: true, pid: process.pid, watcher: getContextWatcherHealth() });
       }
       if (req.method === "GET" && p === "/api/state") {
         return send(200, await getState());
@@ -2265,7 +2304,7 @@ export function startUIServer(port = 7878): http.Server {
             error: `no live session transcript for "${role}"`,
           });
         }
-        latestTurnEconomics(transcript).then(
+        withTimeLimit(latestTurnEconomics(transcript), ECON_CALL_LIMIT_MS, "prompt-clear").then(
           (econ) => {
             if (!econ) {
               return send(404, {
@@ -2399,9 +2438,8 @@ export function startUIServer(port = 7878): http.Server {
   // local screenshot or a smoke test) while the real Command Center keeps
   // owning the lock and the keystroke dispatchers — no double-firing.
   const noServices = process.env.CLAUDELINK_UI_NO_SERVICES === "1";
-  let stopNotifier: () => void = () => {};
   if (!noServices) {
-    stopNotifier = startMessageNotifier();
+    startMessageNotifier();
     schedulerHandle = startScheduler();
     recoveryWatcherHandle = startRecoveryWatcher();
     contextWatcherHandle = startContextWatcher();
@@ -2427,18 +2465,13 @@ export function startUIServer(port = 7878): http.Server {
       if (lock.pid === process.pid) fs.unlinkSync(LOCK_PATH);
     } catch {}
   };
-  const stopAll = () => {
-    stopNotifier();
-    if (schedulerHandle) schedulerHandle.stop();
-    if (recoveryWatcherHandle) recoveryWatcherHandle.stop();
-    if (contextWatcherHandle) contextWatcherHandle.stop();
-    if (rebuildJobHandle) rebuildJobHandle.stop();
-    if (fleetSnapshotHandle) fleetSnapshotHandle.stop();
-    cleanup();
-  };
-  process.on("SIGTERM", () => { stopAll(); process.exit(0); });
-  process.on("SIGINT", () => { stopAll(); process.exit(0); });
-  process.on("exit", () => { stopAll(); });
+  // SHUTDOWN: remove the lock and exit at once. The services are not stopped
+  // one by one (their timers and DB handles end with the process): on
+  // 2026-12-06 a SIGTERM did not end a stuck Command Center, and any stop step
+  // that blocked would also have blocked the "exit" listener.
+  process.on("SIGTERM", () => { cleanup(); process.exit(0); });
+  process.on("SIGINT", () => { cleanup(); process.exit(0); });
+  process.on("exit", () => { cleanup(); });
 
   return server;
 }

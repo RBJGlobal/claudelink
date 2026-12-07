@@ -22,7 +22,9 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import readline from "readline";
+import { scanLines } from "./line-scan.js";
+
+const OVERHEAD_SCAN_LIMIT_MS = 30_000;
 import { projectIdFromCwd, PROJECTS_DIR } from "./usage-reader.js";
 
 export const CLAUDE_MD_LINE_TARGET = 200;
@@ -234,23 +236,28 @@ export async function scanTranscript(file: string): Promise<{ mcpCalled: string[
         }
       }
     };
-    const stream = fs.createReadStream(file, { start: st.offset, end: size - 1, encoding: "utf8" });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-    let consumed = 0;
+    // Time-limited (src/line-scan.ts). The offset moves with each handled
+    // line, so a read cut off by its limit keeps its progress and the next
+    // call resumes after it; this panel then shows the counts so far.
+    const commit = (line: string): void => {
+      handle(line);
+      state.offset += Buffer.byteLength(line, "utf8") + 1;
+    };
+    scanCache.set(file, state);
     let prev: string | null = null;
-    for await (const line of rl) {
-      if (prev !== null) {
-        handle(prev);
-        consumed += Buffer.byteLength(prev, "utf8") + 1;
-      }
-      prev = line;
+    try {
+      await scanLines(
+        file,
+        (line) => {
+          if (prev !== null) commit(prev);
+          prev = line;
+        },
+        { start: state.offset, end: size - 1, limitMs: OVERHEAD_SCAN_LIMIT_MS, label: "overhead" }
+      );
+      if (prev !== null && endsWithNewline) commit(prev);
+    } catch {
+      /* partial counts; resumes next call */
     }
-    if (prev !== null && endsWithNewline) {
-      handle(prev);
-      consumed += Buffer.byteLength(prev, "utf8") + 1;
-    }
-    st.offset += consumed;
-    scanCache.set(file, st);
   }
   return { mcpCalled: [...st.mcpCalled].sort(), modelMix: { ...st.modelMix } };
 }

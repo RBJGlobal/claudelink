@@ -732,7 +732,7 @@ function installHooks(scope: "global" | "project", uninstall: boolean): void {
 async function uiCommand(stop: boolean) {
   const { launchUIIfNeeded, stopUI, getUIStatus } = await import("./ui-launcher.js");
   if (stop) {
-    const ok = stopUI();
+    const ok = await stopUI();
     console.log(ok ? "  Command Center UI stopped." : "  Command Center UI is not running.");
     return;
   }
@@ -910,7 +910,8 @@ async function promptClearCommand(targetRole: string | null): Promise<void> {
       );
       continue;
     }
-    const econ = await latestTurnEconomics(transcript);
+    // A one-off CLI report may read a large file cold: allow 5 minutes.
+    const econ = await latestTurnEconomics(transcript, 300_000);
     if (!econ) {
       console.log(
         `# Agent: ${agent.role} — no usage data in transcript, skipping.`

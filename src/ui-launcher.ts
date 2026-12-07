@@ -6,6 +6,27 @@ import { spawn, execFileSync } from "child_process";
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 const LOCK_PATH = path.join(NEXUS_DIR, "ui.lock");
+export const UI_LOG_PATH = path.join(NEXUS_DIR, "ui.log");
+const UI_LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+// The detached Command Center writes its stdout and stderr here, so a crash or
+// an uncaught error leaves a trace (it used to go to /dev/null). Above 5 MB the
+// old file moves to ui.log.1 (one generation kept). Null on any failure: the
+// UI then starts with its output discarded, as before.
+export function openUILog(logPath: string = UI_LOG_PATH): number | null {
+  try {
+    try {
+      if (fs.statSync(logPath).size > UI_LOG_MAX_BYTES) {
+        fs.renameSync(logPath, logPath + ".1");
+      }
+    } catch {
+      /* no log yet */
+    }
+    return fs.openSync(logPath, "a", 0o600);
+  } catch {
+    return null;
+  }
+}
 const DEFAULT_PORT = 7878;
 
 interface LockInfo {
@@ -86,12 +107,16 @@ export async function launchUIIfNeeded(opts: { openBrowser?: boolean } = {}): Pr
   const uiBin = path.join(__dirname, "ui-bin.js");
   if (!fs.existsSync(uiBin)) return null;
 
+  const out = openUILog();
   const child = spawn(process.execPath, [uiBin, String(DEFAULT_PORT)], {
     detached: true,
-    stdio: "ignore",
+    stdio: out === null ? "ignore" : ["ignore", out, out],
     env: { ...process.env },
   });
   child.unref();
+  if (out !== null) {
+    try { fs.closeSync(out); } catch {}
+  }
 
   // Wait briefly for the child to bind + write the lock.
   for (let i = 0; i < 25; i++) {
@@ -109,19 +134,57 @@ export async function launchUIIfNeeded(opts: { openBrowser?: boolean } = {}): Pr
   return null;
 }
 
-export function stopUI(): boolean {
+// SIGTERM, then SIGKILL if the process is still alive after graceMs. On
+// 2026-12-06 a stuck Command Center ignored SIGTERM and kept port 7878, so a
+// plain SIGTERM left `claudelink ui` unable to start a fresh one.
+// true: the Command Center. false: some other process. null: could not tell
+// (ps failed or timed out).
+function isUIProcess(pid: number): boolean | null {
+  try {
+    const cmd = execFileSync("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    return cmd.includes("ui-bin.js") || cmd.includes("claudelink-ui");
+  } catch {
+    return null;
+  }
+}
+
+export async function stopUI(graceMs = 3000): Promise<boolean> {
   const lock = readLock();
   if (!lock) return false;
   if (!isProcessAlive(lock.pid)) {
     try { fs.unlinkSync(LOCK_PATH); } catch {}
     return false;
   }
+  // Signal only a process that is really the Command Center: a lock left by
+  // a UI that died can name a pid macOS has since given to something else.
+  const isUI = isUIProcess(lock.pid);
+  if (isUI === null) return false; // unknown: leave the lock and the process alone
+  if (!isUI) {
+    try { fs.unlinkSync(LOCK_PATH); } catch {}
+    return false;
+  }
   try {
     process.kill(lock.pid, "SIGTERM");
-    return true;
   } catch {
     return false;
   }
+  for (let waited = 0; waited < graceMs; waited += 100) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (!isProcessAlive(lock.pid)) return true;
+  }
+  try {
+    process.kill(lock.pid, "SIGKILL");
+  } catch {
+    /* already gone */
+  }
+  try {
+    const now = readLock();
+    if (now && now.pid === lock.pid) fs.unlinkSync(LOCK_PATH);
+  } catch {}
+  return true;
 }
 
 export function getUIStatus(): { running: boolean; pid?: number; port?: number; url?: string } {

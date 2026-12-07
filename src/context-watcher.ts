@@ -24,7 +24,6 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import readline from "readline";
 import Database from "better-sqlite3";
 import { NexusDB } from "./db.js";
 import {
@@ -47,10 +46,70 @@ import { verifyHandoff } from "./compact-executor.js";
 import { decideCompactAction, firedAtAfter, inFireQuiet } from "./compact-decision.js";
 import { decideManualAction } from "./manual-decision.js";
 import { isAgentAlive } from "./liveness.js";
+import { scanLines, withTimeLimit, TimeLimitError } from "./line-scan.js";
+import { execFile } from "child_process";
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 const DB_PATH = path.join(NEXUS_DIR, "nexus.db");
 const LOG_PATH = path.join(NEXUS_DIR, "context-watcher.log");
+
+// Time limits for transcript reads (see src/line-scan.ts for why). Measured
+// 2026-12-06 on an unloaded machine: a cold read of a 913 MB transcript took
+// about 4 s (econ) and 3 s (arm gate). 30 s leaves room for a loaded machine;
+// a read that passes it is logged with its byte counts and skipped this tick.
+export const ECON_SCAN_LIMIT_MS = 30_000;
+// Outer bound on one latestTurnEconomics call: its own scan plus any wait for
+// a scan of the same file already running.
+export const ECON_CALL_LIMIT_MS = ECON_SCAN_LIMIT_MS + 5_000;
+export const ARM_GATE_LIMIT_MS = 30_000;
+export const OPPORTUNITY_FILE_LIMIT_MS = 30_000;
+
+// Watcher health, read by the Command Center (/api/heartbeat and /api/state)
+// so a stuck tick is visible even when other endpoints are slow.
+export interface ContextWatcherHealth {
+  tickInFlightSince: number | null; // epoch ms, null when no tick is running
+  step: string | null; // what the running tick is waiting on
+  stalled: boolean; // in flight longer than its worst-case bound
+  stallLimitMs: number | null;
+  // Several ticks in a row in which every transcript read hit its time limit:
+  // ticks finish, but no terminal is being checked.
+  readsFailing: boolean;
+}
+let readsFailing = false;
+let watcherHealth: ContextWatcherHealth = {
+  tickInFlightSince: null,
+  step: null,
+  stalled: false,
+  stallLimitMs: null,
+  readsFailing: false,
+};
+export function getContextWatcherHealth(): ContextWatcherHealth {
+  return { ...watcherHealth, readsFailing };
+}
+// Consecutive ticks with read failures and no successful read before the
+// readsFailing alarm is raised.
+export const READS_FAILING_TICKS = 3;
+
+
+// Worst case for one tick when every read hits its limit: per live agent one
+// econ call and up to two arm-gate reads (manual pass and inject pass), plus a
+// minute. A tick running longer than this is stuck on something unbounded.
+export function tickStallLimitMs(liveAgents: number): number {
+  return Math.max(
+    5 * 60_000,
+    liveAgents * (ECON_CALL_LIMIT_MS + 2 * ARM_GATE_LIMIT_MS) + 60_000
+  );
+}
+
+function notifyStall(message: string): void {
+  if (process.platform !== "darwin" || process.env.CLAUDELINK_NO_NOTIFY === "1") return;
+  const script = `display notification ${JSON.stringify(message)} with title "ClaudeLink"`;
+  try {
+    execFile("osascript", ["-e", script], { timeout: 5000 }, () => {});
+  } catch {
+    /* an alert failure never breaks the watcher */
+  }
+}
 
 function logLine(line: string): void {
   try {
@@ -375,7 +434,7 @@ function foldEconLine(st: EconScanState, line: string): void {
   if (st.recentTs.length > RECENT) st.recentTs.shift();
 }
 
-async function advanceEconScan(file: string): Promise<void> {
+async function advanceEconScan(file: string, limitMs: number): Promise<void> {
   const size = fs.statSync(file).size;
   let st = econScan.get(file);
   if (!st || size < st.offset) {
@@ -393,47 +452,48 @@ async function advanceEconScan(file: string): Promise<void> {
   } catch {
     /* treat as complete */
   }
-  const input = fs.createReadStream(file, { start: st.offset, end: size - 1, encoding: "utf-8" });
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
-  let consumed = 0;
+  // PROGRESS PER LINE: the offset moves with every folded line, so a read cut
+  // off by its time limit keeps what it folded and the next call resumes right
+  // after it. No line is folded twice (recentTs would double count otherwise).
+  // The last line is held back until the next line proves it complete, or the
+  // file ended with a newline when it was measured.
+  const scan = st;
+  const commit = (line: string): void => {
+    foldEconLine(scan, line);
+    scan.offset += Buffer.byteLength(line, "utf8") + 1;
+  };
   let prev: string | null = null;
-  try {
-    for await (const line of rl) {
-      if (prev !== null) {
-        foldEconLine(st, prev);
-        consumed += Buffer.byteLength(prev, "utf8") + 1;
-      }
+  await scanLines(
+    file,
+    (line) => {
+      if (prev !== null) commit(prev);
       prev = line;
-    }
-    if (prev !== null && endsWithNewline) {
-      foldEconLine(st, prev);
-      consumed += Buffer.byteLength(prev, "utf8") + 1;
-    }
-  } finally {
-    // STREAM CLEANUP: explicit close so a transient error mid-stream doesn't
-    // leak the file handle.
-    rl.close();
-    input.destroy();
-  }
-  st.offset += consumed;
-  st.size = size;
+    },
+    { start: scan.offset, end: size - 1, limitMs, label: "econ" }
+  );
+  if (prev !== null && endsWithNewline) commit(prev);
+  scan.size = size;
 }
 
 export async function latestTurnEconomics(
-  file: string
+  file: string,
+  limitMs: number = ECON_SCAN_LIMIT_MS
 ): Promise<TurnEconomics | null> {
-  // Serialize per file: wait out any scan already running, then advance.
-  for (;;) {
-    const running = econInflight.get(file);
-    if (!running) break;
-    await running.catch(() => {});
-  }
-  const p = advanceEconScan(file);
-  econInflight.set(file, p);
-  try {
-    await p;
-  } finally {
-    econInflight.delete(file);
+  // One scan per file at a time. A caller that finds a scan running SHARES its
+  // outcome instead of queueing its own scan after it: the result if it
+  // finished, its error (e.g. TimeLimitError) if not. Queued scans used to
+  // pile up behind a slow read, one per abandoned /api/state poll.
+  const running = econInflight.get(file);
+  if (running) {
+    await running;
+  } else {
+    const p = advanceEconScan(file, limitMs);
+    econInflight.set(file, p);
+    try {
+      await p;
+    } finally {
+      econInflight.delete(file);
+    }
   }
   const st = econScan.get(file);
   if (!st || st.contextTokens === null) return null;
@@ -515,32 +575,38 @@ export async function projectCompactOpportunity(
       } catch {
         continue;
       }
-      const rl = readline.createInterface({
-        input: fs.createReadStream(file, { encoding: "utf-8" }),
-        crlfDelay: Infinity,
-      });
-      for await (const line of rl) {
-        if (line.indexOf('"usage"') === -1) continue;
-        let o: any;
-        try {
-          o = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        const msg = o?.message;
-        if (!msg?.usage || !msg?.model || msg.model === "<synthetic>") continue;
-        if (msg.id && o.requestId) {
-          const key = msg.id + "::" + o.requestId;
-          if (seen.has(key)) continue;
-          seen.add(key);
-        }
-        const ts = Date.parse(o.timestamp || "");
-        if (!Number.isFinite(ts) || ts < windowStartMs) continue;
-        const ctx = inputSideTokens(msg.usage);
-        if (ctx > thresholdTokens) {
-          pFlagged++;
-          pExcess += Math.max(0, ctx - compactBaselineTokens);
-        }
+      // Counts from a file whose read passes its time limit are kept up to
+      // the cut-off, so that file is under-counted. Display only, not a gate.
+      try {
+        await scanLines(
+          file,
+          (line) => {
+            if (line.indexOf('"usage"') === -1) return;
+            let o: any;
+            try {
+              o = JSON.parse(line);
+            } catch {
+              return;
+            }
+            const msg = o?.message;
+            if (!msg?.usage || !msg?.model || msg.model === "<synthetic>") return;
+            if (msg.id && o.requestId) {
+              const key = msg.id + "::" + o.requestId;
+              if (seen.has(key)) return;
+              seen.add(key);
+            }
+            const ts = Date.parse(o.timestamp || "");
+            if (!Number.isFinite(ts) || ts < windowStartMs) return;
+            const ctx = inputSideTokens(msg.usage);
+            if (ctx > thresholdTokens) {
+              pFlagged++;
+              pExcess += Math.max(0, ctx - compactBaselineTokens);
+            }
+          },
+          { limitMs: OPPORTUNITY_FILE_LIMIT_MS, label: "opportunity" }
+        );
+      } catch (e: any) {
+        logLine(`scan-error ${e?.message ?? String(e)}`);
       }
     }
     if (pFlagged > 0) {
@@ -583,7 +649,8 @@ export async function projectCompactOpportunity(
 // safety-critical thing we can catch in a test.
 export async function armGate(
   file: string,
-  checkpointTs: number | null
+  checkpointTs: number | null,
+  limitMs: number = ARM_GATE_LIMIT_MS
 ): Promise<{
   idle: boolean;
   turnsSinceSignal: number;
@@ -595,40 +662,41 @@ export async function armGate(
   latestType: string;
   ageSec: number;
 }> {
-  let latest: {
+  // Declared with a cast: it is assigned inside the scanLines callback, which
+  // TypeScript's flow analysis cannot see, so a plain `= null` narrows to never.
+  let latest = null as {
     type: string;
     stop: string | null;
     ts: number;
     toolUse: boolean;
-  } | null = null;
+  } | null;
   let turnsSince = 0;
-  const input = fs.createReadStream(file, { encoding: "utf-8" });
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
-  try {
-    for await (const line of rl) {
-      if (line.indexOf('"type"') === -1) continue;
+  // Time-limited (src/line-scan.ts). A read that passes the limit THROWS
+  // TimeLimitError: callers treat that as "not idle" and act on nothing.
+  await scanLines(
+    file,
+    (line) => {
+      if (line.indexOf('"type"') === -1) return;
       let o: any;
       try {
         o = JSON.parse(line);
       } catch {
-        continue;
+        return;
       }
-      if (o.type !== "user" && o.type !== "assistant") continue;
+      if (o.type !== "user" && o.type !== "assistant") return;
       const m = o.message || {};
       let toolUse = false;
       if (Array.isArray(m.content))
         for (const b of m.content) if (b && b.type === "tool_use") toolUse = true;
       const ts = Date.parse(o.timestamp || "");
-      if (!Number.isFinite(ts)) continue;
+      if (!Number.isFinite(ts)) return;
       if (latest === null || ts >= latest.ts) {
         latest = { type: o.type, stop: m.stop_reason ?? null, ts, toolUse };
       }
       if (checkpointTs != null && ts > checkpointTs) turnsSince++;
-    }
-  } finally {
-    rl.close();
-    input.destroy();
-  }
+    },
+    { limitMs, label: "arm-gate" }
+  );
   if (!latest)
     return {
       idle: false,
@@ -748,19 +816,103 @@ export function startContextWatcher(): ContextWatcherHandle {
     return rows.filter((r) => isAgentAlive(r));
   };
 
+  // WATCHDOG. Every await a tick reaches is time-limited, so a tick always
+  // finishes; this only RAISES THE ALARM if that ever stops being true (the
+  // 2026-12-05 hang went unnoticed for ~12 h). It never aborts or restarts a
+  // tick, so it adds no path that could type into a terminal. Checked on each
+  // skipped interval; alerts once per stuck tick.
+  // Monotonic clock: wall time jumps across laptop sleep and would read a
+  // tick that spans a sleep as stuck.
+  let tickStartedAt = 0;
+  let stallLimitMs = tickStallLimitMs(0);
+  let stallAlerted = false;
+  // Per-tick read outcomes for the readsFailing alarm.
+  let readsOk = 0;
+  let readLimitHits = 0;
+  let failingTicks = 0;
+  const countRead = (e?: unknown): void => {
+    if (e === undefined) readsOk++;
+    else if (e instanceof TimeLimitError) readLimitHits++;
+  };
+  // The agent row as it is NOW. The tick reads rows once at its start and a
+  // transcript read can take up to its time limit, so decisions after a read
+  // use a fresh row (consent, manual click) and a fresh clock.
+  const reloadAgent = (id: string): WatchedAgent | null => {
+    const row = openDb()
+      .prepare(
+        `SELECT id, role, pid, tty, terminal_app, pane_id, session_id, transcript_path,
+                checkpoint_ts, checkpoint_safe_to_clear, checkpoint_handoff_path,
+                checkpoint_consent_ts, manual_action, manual_action_ts, last_seen
+           FROM agents WHERE id = ?`
+      )
+      .get(id) as WatchedAgent | undefined;
+    return row && isAgentAlive(row) ? row : null;
+  };
+  // Fields whose change during the read means the read's idle verdict does
+  // not cover the fresh row: a consent given during the read (it must be
+  // matched by an idle read taken AFTER it, i.e. next tick) and anything that
+  // decides where the keystroke goes. Any change skips this agent for this
+  // tick, which only ever makes the watcher do less.
+  const changedDuringRead = (old: WatchedAgent, fresh: WatchedAgent): string | null => {
+    const keys: (keyof WatchedAgent)[] = [
+      "checkpoint_consent_ts",
+      "checkpoint_safe_to_clear",
+      "transcript_path",
+      "session_id",
+      "tty",
+      "terminal_app",
+      "pane_id",
+      "pid",
+    ];
+    for (const k of keys) if (old[k] !== fresh[k]) return String(k);
+    return null;
+  };
+  const setStep = (step: string): void => {
+    watcherHealth.step = step;
+  };
+
   const tick = async () => {
     const summary = { checked: 0, flagged: 0, wouldNudge: 0, injected: 0 };
     if (tickInProgress) {
-      logLine("skip-tick: previous tick still in flight");
+      const inFlightMs = performance.now() - tickStartedAt;
+      logLine(
+        `skip-tick: previous tick still in flight for ${Math.round(inFlightMs / 1000)}s ` +
+          `(step=${watcherHealth.step ?? "none"})`
+      );
+      if (!stallAlerted && inFlightMs > stallLimitMs) {
+        stallAlerted = true;
+        watcherHealth.stalled = true;
+        logLine(
+          `tick-stalled: in flight ${Math.round(inFlightMs / 1000)}s, bound ` +
+            `${Math.round(stallLimitMs / 1000)}s, step=${watcherHealth.step ?? "none"}. ` +
+            `Auto-compact checks are not running.`
+        );
+        notifyStall(
+          "Auto-compact checks are stuck. Restart the Command Center: claudelink ui --stop, then claudelink ui."
+        );
+      }
       return summary;
     }
     tickInProgress = true;
+    tickStartedAt = performance.now();
+    stallAlerted = false;
+    readsOk = 0;
+    readLimitHits = 0;
+    watcherHealth = {
+      tickInFlightSince: Date.now(),
+      step: "start",
+      stalled: false,
+      stallLimitMs,
+      readsFailing: false,
+    };
     try {
       const s = readContextWatcherSettings();
       if (!s.enabled) return summary;
-      const now = Date.now();
+      let now = Date.now();
       const cooldownMs = s.cooldownMin * 60 * 1000;
       const live = liveAgents();
+      stallLimitMs = tickStallLimitMs(live.length);
+      watcherHealth.stallLimitMs = stallLimitMs;
 
       // ── MANUAL OVERRIDES ──────────────────────────────────────────────────
       // Founder-clicked Compact/Clear from the Command Center, handled in their
@@ -772,14 +924,14 @@ export function startContextWatcher(): ContextWatcherHandle {
       // fires later. Ambiguity does NOT block the ASK — a parked terminal reads
       // ambiguous, and the ask (typed by exact tty) is what wakes it.
       // Same ask + keystroke path as the autonomous handshake.
-      for (const a of live) {
+      for (let a of live) {
         const manual = a.manual_action;
         if (manual !== "compact" && manual !== "clear") continue;
 
         const ckMin: number | null =
           a.checkpoint_ts != null ? (now - a.checkpoint_ts) / 60000 : null;
         const requestedTs = a.manual_action_ts ?? now;
-        const ageMs = now - requestedTs;
+        let ageMs = now - requestedTs;
         const st =
           state.get(a.id) || { lastNudgedAt: 0, nudgeCount: 0, lastAskedAt: 0 };
 
@@ -803,7 +955,56 @@ export function startContextWatcher(): ContextWatcherHandle {
           continue;
         }
 
-        const ag = await armGate(session.file, a.checkpoint_ts);
+        let ag: Awaited<ReturnType<typeof armGate>>;
+        try {
+          setStep(`${a.role}:manual-arm-gate`);
+          ag = await armGate(session.file, a.checkpoint_ts);
+          countRead();
+        } catch (e: any) {
+          countRead(e);
+          // Idle state unknown: act on nothing. Same TTL mop-up as above so a
+          // click on a terminal whose transcript can't be read still expires.
+          if (ageMs > MANUAL_TTL_MS) {
+            clearManualAction(a.id);
+            logLine(`manual-expired ${a.role} action=${manual} (gate read failed)`);
+          }
+          logGateStatus({
+            role: a.role,
+            agent_id: a.id,
+            mode: s.mode,
+            decision: "manual-skip-gate-error",
+            reason: `${manual}: ${e?.message ?? String(e)} (kept until ttl)`,
+            ambiguous: session.ambiguous,
+            signal_age_min: ckMin,
+            safe_to_clear: a.checkpoint_safe_to_clear === 1 ? 1 : 0,
+          });
+          continue;
+        }
+        // Decide on the row and clock as they are after the read: a click the
+        // operator cancelled or replaced during the read is not acted on.
+        now = Date.now();
+        {
+          const fresh = reloadAgent(a.id);
+          const changed = !fresh
+            ? "agent gone"
+            : fresh.manual_action !== manual || fresh.manual_action_ts !== a.manual_action_ts
+              ? "manual_action"
+              : changedDuringRead(a, fresh);
+          if (changed) {
+            logGateStatus({
+              role: a.role,
+              agent_id: a.id,
+              mode: s.mode,
+              decision: "manual-skip-changed",
+              reason: `${manual}: ${changed} changed during the transcript read`,
+              signal_age_min: ckMin,
+              safe_to_clear: a.checkpoint_safe_to_clear === 1 ? 1 : 0,
+            });
+            continue;
+          }
+          a = fresh!;
+        }
+        ageMs = now - requestedTs;
         const handoffOk =
           !!a.checkpoint_handoff_path &&
           verifyHandoff(a.checkpoint_handoff_path).ok;
@@ -914,7 +1115,7 @@ export function startContextWatcher(): ContextWatcherHandle {
         continue;
       }
 
-      for (const a of live) {
+      for (let a of live) {
         if (a.manual_action === "compact" || a.manual_action === "clear")
           continue; // owned by the manual-override pass above
         summary.checked++;
@@ -941,8 +1142,16 @@ export function startContextWatcher(): ContextWatcherHandle {
 
         let econ: TurnEconomics | null;
         try {
-          econ = await latestTurnEconomics(session.file);
+          setStep(`${a.role}:econ`);
+          econ = await withTimeLimit(
+            latestTurnEconomics(session.file),
+            ECON_CALL_LIMIT_MS,
+            "econ-call"
+          );
+          countRead();
+          now = Date.now();
         } catch (e: any) {
+          countRead(e);
           logGateStatus({
             role: a.role,
             agent_id: a.id,
@@ -1107,7 +1316,42 @@ export function startContextWatcher(): ContextWatcherHandle {
           // gate prevents mid-tool-call interruption), so the ask ENCOURAGES a
           // handoff update without hard-gating on it. handoff_ok stays the
           // stronger gate reserved for the future destructive /clear path.
-          const ag = await armGate(session.file, a.checkpoint_ts);
+          let ag: Awaited<ReturnType<typeof armGate>>;
+          try {
+            setStep(`${a.role}:arm-gate`);
+            ag = await armGate(session.file, a.checkpoint_ts);
+            countRead();
+          } catch (e: any) {
+            countRead(e);
+            // Idle state unknown: no ask, no fire, no state change this tick.
+            logGateStatus({
+              ...(commonFields as GateStatusFields),
+              decision: "inject-skip-gate-error",
+              reason: e?.message ?? String(e),
+              allowlisted: true,
+            });
+            continue;
+          }
+          // Consent and clock as they are after the read (see reloadAgent).
+          now = Date.now();
+          {
+            const fresh = reloadAgent(a.id);
+            const changed = !fresh
+              ? "agent gone"
+              : fresh.manual_action === "compact" || fresh.manual_action === "clear"
+                ? "manual click (manual pass owns it)"
+                : changedDuringRead(a, fresh);
+            if (changed) {
+              logGateStatus({
+                ...(commonFields as GateStatusFields),
+                decision: "inject-skip-changed",
+                reason: `${changed} changed during the transcript read`,
+                allowlisted: true,
+              });
+              continue;
+            }
+            a = fresh!;
+          }
           const handoffOk = !!a.checkpoint_handoff_path && verifyHandoff(a.checkpoint_handoff_path).ok;
           const consentFreshMs = s.consentFreshMin * 60 * 1000;
           const consentAgeMs =
@@ -1217,7 +1461,34 @@ export function startContextWatcher(): ContextWatcherHandle {
       }
       return summary;
     } finally {
+      if (watcherHealth.stalled) {
+        logLine(`tick-recovered after ${Math.round((performance.now() - tickStartedAt) / 1000)}s`);
+      }
+      if (readsOk > 0) {
+        if (readsFailing) logLine("reads-recovered: transcript reads succeed again");
+        failingTicks = 0;
+        readsFailing = false;
+      } else if (readLimitHits > 0) {
+        failingTicks++;
+        if (failingTicks >= READS_FAILING_TICKS && !readsFailing) {
+          readsFailing = true;
+          logLine(
+            `reads-failing: ${failingTicks} ticks in a row where every transcript read hit its ` +
+              `time limit. Auto-compact checks are not running.`
+          );
+          notifyStall(
+            "Auto-compact checks are failing: transcript reads time out. Restart the Command Center: claudelink ui --stop, then claudelink ui."
+          );
+        }
+      }
       tickInProgress = false;
+      watcherHealth = {
+        tickInFlightSince: null,
+        step: null,
+        stalled: false,
+        stallLimitMs,
+        readsFailing: false,
+      };
     }
   };
 
