@@ -50,6 +50,7 @@ import { verifyHandoff } from "./compact-executor.js";
 import { buildPromptClearText } from "./prompt-clear.js";
 import { QUOTA_PATH, quotaFreshness, proxyIsRunning } from "./usage-proxy.js";
 import { isAgentAlive } from "./liveness.js";
+import { notifyAsync } from "./osascript.js";
 
 // /api/state waits at most this long for one agent's transcript read. A slower
 // read keeps going in the background (bounded by its own limit) and warms the
@@ -2491,28 +2492,12 @@ export function startUIServer(port = 7878): http.Server {
 
 const NOTIFY_POLL_MS = 2000;
 
-function escapeForOsascript(s: string): string {
-  return s
-    .replace(/\\/g, "\\\\")
-    .replace(/"/g, '\\"')
-    .replace(/[\r\n\t]+/g, " ")
-    .trim();
-}
-
 function fireDesktopNotification(title: string, body: string): void {
   if (process.platform !== "darwin") return;
   if (process.env.CLAUDELINK_NOTIFY === "off") return;
-  const t = escapeForOsascript(title).slice(0, 80);
-  const b = escapeForOsascript(body).slice(0, 200);
-  try {
-    execFileSync(
-      "osascript",
-      ["-e", `display notification "${b}" with title "${t}"`],
-      { timeout: 1500, stdio: ["ignore", "ignore", "ignore"] }
-    );
-  } catch {
-    // Notifications must never break the UI server.
-  }
+  // notifyAsync never blocks and never kills the osascript at a time limit
+  // (see osascript.ts); it escapes the text itself.
+  notifyAsync(body.slice(0, 200), title.slice(0, 80));
 }
 
 interface NotifyRow {

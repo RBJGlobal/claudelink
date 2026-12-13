@@ -41,13 +41,13 @@ import {
   ContextWatcherSettings,
   WatcherMode,
 } from "./context-watcher-settings.js";
-import { injectKeystroke, NudgeCandidate } from "./scheduler.js";
+import { injectKeystrokeAsync, KEYSTROKE_SOFT_LIMIT_MS, NudgeCandidate } from "./scheduler.js";
+import { notifyAsync, osaCanStart } from "./osascript.js";
 import { verifyHandoff } from "./compact-executor.js";
 import { decideCompactAction, firedAtAfter, inFireQuiet } from "./compact-decision.js";
 import { decideManualAction } from "./manual-decision.js";
 import { isAgentAlive } from "./liveness.js";
 import { scanLines, withTimeLimit, TimeLimitError } from "./line-scan.js";
-import { execFile } from "child_process";
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 const DB_PATH = path.join(NEXUS_DIR, "nexus.db");
@@ -92,23 +92,20 @@ export const READS_FAILING_TICKS = 3;
 
 
 // Worst case for one tick when every read hits its limit: per live agent one
-// econ call and up to two arm-gate reads (manual pass and inject pass), plus a
-// minute. A tick running longer than this is stuck on something unbounded.
+// econ call, up to two arm-gate reads (manual pass and inject pass) and two
+// keystroke waits (manual pass and inject pass), plus a minute. A tick running
+// longer than this is stuck on something unbounded.
 export function tickStallLimitMs(liveAgents: number): number {
   return Math.max(
     5 * 60_000,
-    liveAgents * (ECON_CALL_LIMIT_MS + 2 * ARM_GATE_LIMIT_MS) + 60_000
+    liveAgents * (ECON_CALL_LIMIT_MS + 2 * ARM_GATE_LIMIT_MS + 2 * KEYSTROKE_SOFT_LIMIT_MS) + 60_000
   );
 }
 
 function notifyStall(message: string): void {
-  if (process.platform !== "darwin" || process.env.CLAUDELINK_NO_NOTIFY === "1") return;
-  const script = `display notification ${JSON.stringify(message)} with title "ClaudeLink"`;
-  try {
-    execFile("osascript", ["-e", script], { timeout: 5000 }, () => {});
-  } catch {
-    /* an alert failure never breaks the watcher */
-  }
+  if (process.env.CLAUDELINK_NO_NOTIFY === "1") return;
+  // Never kills the osascript at a time limit (see osascript.ts).
+  notifyAsync(message, "ClaudeLink");
 }
 
 function logLine(line: string): void {
@@ -1071,7 +1068,7 @@ export function startContextWatcher(): ContextWatcherHandle {
 
         if (action.kind === "ask") {
           const askMsg = manual === "clear" ? MANUAL_CLEAR_ASK : s.askMessage;
-          const result = injectKeystroke(candidate, askMsg);
+          const result = await injectKeystrokeAsync(candidate, askMsg);
           // Arm the re-ask cooldown only when the prompt actually landed (ok), or
           // can never land (skip = unsupported terminal — permanent, don't retry
           // every tick). A "fail" is a TRANSIENT iTerm2 timeout (osascript queued
@@ -1093,7 +1090,7 @@ export function startContextWatcher(): ContextWatcherHandle {
         // for /clear). CONSUME consent and CLEAR the request only on a successful
         // keystroke, so one yes maps to one action and a failed inject is retried
         // next tick instead of silently dropped.
-        const result = injectKeystroke(candidate, action.command);
+        const result = await injectKeystrokeAsync(candidate, action.command);
         // "unknown" = osascript timed out but iTerm may have typed it. Treat as
         // fired: retrying is what typed /compact repeatedly. One click, one try.
         if (result === "ok" || result === "unknown") {
@@ -1401,7 +1398,7 @@ export function startContextWatcher(): ContextWatcherHandle {
 
           if (action.kind === "ask") {
             // Asking is NOT the irreversible action — do NOT latch oneShot here.
-            const result = injectKeystroke(candidate, s.askMessage);
+            const result = await injectKeystrokeAsync(candidate, s.askMessage);
             st.lastAskedAt = now;
             state.set(a.id, st);
             logGateStatus({
@@ -1423,6 +1420,24 @@ export function startContextWatcher(): ContextWatcherHandle {
           // disk / permission error. If the latch fails we MUST NOT proceed —
           // skip this agent and log loudly.
           if (s.oneShot) {
+            // The latch turns the watcher off for good, so only set it when
+            // the keystroke can start now. Otherwise a busy terminal (another
+            // job's keystroke still running) or a full osascript slot would
+            // burn the one shot without typing anything. Nothing can take the
+            // slot between this check and the call below: there is no await
+            // in between.
+            if (
+              (candidate.terminal_app || "").toLowerCase() === "iterm2" &&
+              !osaCanStart(`tty:${candidate.tty}`)
+            ) {
+              logGateStatus({
+                ...(commonFields as GateStatusFields),
+                ...injectFields,
+                decision: "inject-skip-busy",
+                reason: "osascript busy for this terminal; one-shot kept, retry next tick",
+              });
+              continue;
+            }
             try {
               writeContextWatcherSettings({ enabled: false });
               logLine(`ONE-SHOT LATCH set (enabled=false) before firing ${a.role}`);
@@ -1436,7 +1451,7 @@ export function startContextWatcher(): ContextWatcherHandle {
               continue;
             }
           }
-          const result = injectKeystroke(candidate, s.message);
+          const result = await injectKeystrokeAsync(candidate, s.message);
           // CONSUME the consent only on a SUCCESSFUL inject: one yes → one
           // compact. Post-/compact the flag would otherwise still read 1 and
           // re-fire next tick (non-oneShot); this also stops a stale yes firing

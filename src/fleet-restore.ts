@@ -13,6 +13,7 @@ import { execFileSync } from "child_process";
 import Database from "better-sqlite3";
 import { cwdForPid } from "./usage-reader.js";
 import { injectKeystroke } from "./scheduler.js";
+import { runOsascript } from "./osascript.js";
 import { waitForIterm, paneContents, pressEnter, lastLine } from "./iterm.js";
 import { isAgentAlive } from "./liveness.js";
 
@@ -165,11 +166,13 @@ function paneShell(tty: string): { cwd: string | null; idle: boolean } {
   }
 }
 
-// null = iTerm2 could not be read this time (busy or not running).
-export function listItermPanes(): Pane[] | null {
-  const script = `tell application "iTerm2"
+// Control characters are built outside the tell block. Inside it the word
+// "character" is resolved against iTerm2's dictionary, and the Command Center
+// log showed that compile failing at times ("Expected , but found class
+// name"); outside the block it is plain AppleScript.
+const PANES_SCRIPT = `set d to (character id 9)
+  tell application "iTerm2"
     set out to ""
-    set d to (ASCII character 9)
     repeat with w in windows
       set n to 0
       repeat with t in tabs of w
@@ -181,12 +184,31 @@ export function listItermPanes(): Pane[] | null {
     end repeat
     return out
   end tell`;
+
+// null = iTerm2 could not be read this time (busy or not running).
+// Synchronous: for one-off CLI commands (restore, restart prep).
+export function listItermPanes(): Pane[] | null {
   let raw: string;
   try {
-    raw = execFileSync("osascript", ["-e", script], { timeout: 5000, encoding: "utf8" });
+    raw = execFileSync("osascript", ["-e", PANES_SCRIPT], {
+      timeout: 5000,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
   } catch {
     return null;
   }
+  return parsePanes(raw);
+}
+
+// For the Command Center's periodic snapshot: never kills the osascript at a
+// time limit (see osascript.ts).
+export async function listItermPanesAsync(): Promise<Pane[] | null> {
+  const r = await runOsascript(PANES_SCRIPT, { label: "fleet-snapshot", softLimitMs: 15_000 });
+  return r.kind === "ok" ? parsePanes(r.stdout) : null;
+}
+
+function parsePanes(raw: string): Pane[] {
   const panes: Pane[] = [];
   for (const line of raw.split("\n")) {
     const f = line.split("\t");
@@ -220,8 +242,8 @@ function isAlive(pid: number): boolean {
 
 // One capture: live agents joined to their panes by tty. Returns the number of
 // live agents captured, or -1 when iTerm2 could not be read (nothing written).
-export function captureSnapshot(): number {
-  const panes = listItermPanes();
+export function captureSnapshot(panesIn?: Pane[] | null): number {
+  const panes = panesIn === undefined ? listItermPanes() : panesIn;
   if (panes === null) return -1;
   let rows: any[];
   const db = new Database(DB_PATH, { readonly: true });
@@ -261,10 +283,25 @@ export function captureSnapshot(): number {
 
 export interface FleetSnapshotHandle { stop: () => void }
 
+// Every 5 minutes (was every minute): each capture is one osascript launch.
+export const SNAPSHOT_INTERVAL_MS = 5 * 60_000;
+
 export function startFleetSnapshot(): FleetSnapshotHandle {
-  const tick = () => { try { captureSnapshot(); } catch { /* never breaks the UI */ } };
-  const first = setTimeout(tick, 15000);
-  const timer = setInterval(tick, 60000);
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      captureSnapshot(await listItermPanesAsync());
+    } catch {
+      /* never breaks the UI */
+    } finally {
+      running = false;
+    }
+  };
+  const run = () => { void tick(); };
+  const first = setTimeout(run, 15000);
+  const timer = setInterval(run, SNAPSHOT_INTERVAL_MS);
   first.unref();
   timer.unref();
   return { stop: () => { clearTimeout(first); clearInterval(timer); } };

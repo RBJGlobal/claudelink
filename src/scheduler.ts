@@ -24,6 +24,7 @@ import {
   SchedulerSettings,
 } from "./scheduler-settings.js";
 import { isAgentAlive } from "./liveness.js";
+import { runOsascript, osaKeyBusy } from "./osascript.js";
 
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 const DB_PATH = path.join(NEXUS_DIR, "nexus.db");
@@ -86,6 +87,12 @@ export function injectKeystroke(c: NudgeCandidate, text: string): "ok" | "skip" 
     }
 
     if (app === "iterm2") {
+      // An async keystroke for this terminal may still be running (left to
+      // finish after its soft limit). Typing now could interleave the two.
+      if (osaKeyBusy(`tty:${c.tty}`)) {
+        logLine(`fail role=${c.role} tty=${c.tty} reason="busy: an osascript for this terminal is still running"`);
+        return "fail";
+      }
       // Two-write dispatch — required for Codex CLI compatibility.
       //
       // iTerm2's `write text` with multi-character content goes through a
@@ -102,19 +109,7 @@ export function injectKeystroke(c: NudgeCandidate, text: string): "ok" | "skip" 
       //
       // This is correct for Claude Code and Gemini CLI too — both accept CR
       // as the submit byte.
-      const script = `tell application "iTerm2"
-        repeat with w in windows
-          repeat with t in tabs of w
-            repeat with s in sessions of t
-              if (tty of s) is "${escapeForAppleScript(c.tty)}" then
-                tell s to write text "${escapeForAppleScript(text)}" without newline
-                delay 0.05
-                tell s to write text (ASCII character 13) without newline
-              end if
-            end repeat
-          end repeat
-        end repeat
-      end tell`;
+      const script = itermKeystrokeScript(c.tty, text);
       execFileSync("osascript", ["-e", script], {
         timeout: 3000,
         stdio: ["ignore", "ignore", "pipe"],
@@ -139,6 +134,71 @@ export function injectKeystroke(c: NudgeCandidate, text: string): "ok" | "skip" 
       return "unknown";
     }
     return "fail";
+  }
+}
+
+// Control characters are built outside the tell block. Inside it the word
+// "character" is resolved against iTerm2's dictionary, and the Command Center
+// log showed that compile failing at times ("Expected , but found class
+// name"); outside the block it is plain AppleScript.
+export function itermKeystrokeScript(tty: string, text: string): string {
+  return `set cr to (character id 13)
+      tell application "iTerm2"
+        repeat with w in windows
+          repeat with t in tabs of w
+            repeat with s in sessions of t
+              if (tty of s) is "${escapeForAppleScript(tty)}" then
+                tell s to write text "${escapeForAppleScript(text)}" without newline
+                delay 0.05
+                tell s to write text cr without newline
+              end if
+            end repeat
+          end repeat
+        end repeat
+      end tell`;
+}
+
+// How long the background jobs wait for a keystroke before reporting
+// "unknown". The osascript is NOT killed at this point (that leaks a
+// window-server port each time); it is left to finish, and no other
+// keystroke for the same terminal starts until it has.
+export const KEYSTROKE_SOFT_LIMIT_MS = 10_000;
+
+// Async form of injectKeystroke for the Command Center's background jobs
+// (scheduler, context watcher, Recovery Watcher). Same result contract:
+//   "ok"      delivered
+//   "skip"    can never be delivered (unsupported terminal)
+//   "fail"    nothing was typed (osascript error, or another osascript for
+//             this terminal is still running, or too many are running)
+//   "unknown" still running after the soft limit: it may well land. Callers
+//             that type an irreversible command must not retry on "unknown".
+// The one-per-terminal rule also keeps two jobs from typing into the same
+// terminal at once, which the synchronous version got from blocking the
+// event loop.
+export async function injectKeystrokeAsync(
+  c: NudgeCandidate,
+  text: string,
+  softLimitMs = KEYSTROKE_SOFT_LIMIT_MS
+): Promise<"ok" | "skip" | "fail" | "unknown"> {
+  const app = (c.terminal_app || "").toLowerCase();
+  if (app !== "iterm2") return injectKeystroke(c, text);
+  const r = await runOsascript(itermKeystrokeScript(c.tty, text), {
+    label: "keystroke",
+    softLimitMs,
+    key: `tty:${c.tty}`,
+  });
+  switch (r.kind) {
+    case "ok":
+      return "ok";
+    case "abandoned":
+      logLine(`unknown role=${c.role} tty=${c.tty} reason="osascript still running after ${softLimitMs}ms (left to finish)"`);
+      return "unknown";
+    case "busy":
+      logLine(`fail role=${c.role} tty=${c.tty} reason="busy: an osascript for this terminal (or too many in total) is still running"`);
+      return "fail";
+    default:
+      logLine(`fail role=${c.role} tty=${c.tty} terminal_app="iterm2" error="osascript exit ${r.code}: ${r.stderr}"`);
+      return "fail";
   }
 }
 
@@ -257,7 +317,7 @@ export function unreadSnapshot(
 export interface SchedulerHandle {
   reschedule: () => void;
   stop: () => void;
-  tickNow: () => { fired: number; skipped: number; failed: number }; // for tests
+  tickNow: () => Promise<{ fired: number; skipped: number; failed: number }>; // for tests
 }
 
 export function startScheduler(): SchedulerHandle {
@@ -273,8 +333,25 @@ export function startScheduler(): SchedulerHandle {
     return db;
   };
 
-  const tick = (): { fired: number; skipped: number; failed: number } => {
+  // One tick at a time: dispatch is async, so a slow tick must not overlap
+  // the next one.
+  let tickInProgress = false;
+  const tick = async (): Promise<{ fired: number; skipped: number; failed: number }> => {
     const summary = { fired: 0, skipped: 0, failed: 0 };
+    if (tickInProgress) {
+      logLine(`skip-tick: previous tick still in flight`);
+      return summary;
+    }
+    tickInProgress = true;
+    try {
+      return await runTick(summary);
+    } finally {
+      tickInProgress = false;
+    }
+  };
+  const runTick = async (
+    summary: { fired: number; skipped: number; failed: number }
+  ): Promise<{ fired: number; skipped: number; failed: number }> => {
     let candidates: NudgeCandidate[];
     try {
       candidates = selectCandidates(openDb());
@@ -346,7 +423,7 @@ export function startScheduler(): SchedulerHandle {
         );
       }
 
-      const result = injectKeystroke(c, NUDGE_TEXT);
+      const result = await injectKeystrokeAsync(c, NUDGE_TEXT);
       // "ok" and "unknown" may both have typed into the terminal, so both
       // count toward the limit. "fail" and "skip" typed nothing.
       if (state && (result === "ok" || result === "unknown")) {
@@ -396,11 +473,7 @@ export function startScheduler(): SchedulerHandle {
     }
     const ms = settings.intervalMin * 60 * 1000;
     timer = setInterval(() => {
-      try {
-        tick();
-      } catch (e: any) {
-        logLine(`tick-uncaught: ${e?.message ?? String(e)}`);
-      }
+      tick().catch((e: any) => logLine(`tick-uncaught: ${e?.message ?? String(e)}`));
     }, ms);
     logLine(`reschedule: enabled, intervalMin=${settings.intervalMin}`);
   };

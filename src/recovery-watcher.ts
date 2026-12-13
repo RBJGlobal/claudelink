@@ -29,7 +29,8 @@ import fs from "fs";
 import crypto from "crypto";
 import { execFileSync } from "child_process";
 import Database from "better-sqlite3";
-import { injectKeystroke, NudgeCandidate } from "./scheduler.js";
+import { injectKeystrokeAsync, NudgeCandidate } from "./scheduler.js";
+import { runOsascript, notifyAsync } from "./osascript.js";
 import {
   readRecoveryWatcherSettings,
   RecoveryWatcherSettings,
@@ -131,7 +132,217 @@ interface AgentState {
   lastFiredAt: number; // epoch ms
   consecutiveFires: number;
   escalated: boolean;
+  gate: ReadGateState;
 }
+
+// ---- Which terminals to read this tick ------------------------------------
+//
+// Reading a terminal's screen costs an osascript launch, and every launch
+// opens a window-server connection (see osascript.ts). Reading every
+// terminal every tick was ~560 launches an hour on a 12-terminal fleet. A
+// stuck Claude Code terminal stops writing its transcript, and the last
+// entry it wrote is the API error itself (isApiErrorMessage) or the tool
+// result that says auto mode cannot decide. So:
+//   - transcript written in the last ACTIVE_MS and not ending in an error:
+//     the agent is working, do not read its screen;
+//   - transcript ends in an error: read now (and every tick while the screen
+//     still shows the error, so cooldown and escalation work as before);
+//   - transcript quiet: read once per quiet spell, then again every
+//     SAFETY_REREAD_MS, in case an error reached the screen but not the file
+//     or transcript_path is stale;
+//   - no transcript known (Codex, Gemini): read on a back-off that doubles,
+//     up to MAX_BACKOFF_MS, while the screen tail stays the same.
+
+export const ACTIVE_MS = 2 * 60_000;
+// Ten minutes: with one batched osascript per tick a re-read is cheap, and
+// transcript_path can be missing (hooks not installed) or stale (after a
+// /clear, until the next Stop hook), so this bounds the detection delay.
+export const SAFETY_REREAD_MS = 10 * 60_000;
+export const MAX_BACKOFF_MS = 10 * 60_000;
+
+export interface TranscriptSignal {
+  mtimeMs: number;
+  size: number;
+  /** The last user/assistant entry is an API error or an auto-mode stop. */
+  tailError: boolean;
+  /** The last user/assistant entry is a normal assistant reply: the agent
+   *  is answering again, so an earlier incident is over. */
+  assistantOk: boolean;
+}
+
+export interface ReadGateState {
+  seenMtimeMs: number;
+  seenSize: number;
+  nextReadAt: number; // 0 = due now
+  step: number; // back-off step for terminals without a transcript
+  lastTailHash: string | null;
+}
+
+export function newGateState(): ReadGateState {
+  return { seenMtimeMs: -1, seenSize: -1, nextReadAt: 0, step: 0, lastTailHash: null };
+}
+
+/** Decide whether to read this terminal's screen now. Updates st.seen* and
+ *  resets st.nextReadAt when the transcript changed. */
+export function readGate(
+  st: ReadGateState,
+  t: TranscriptSignal | null,
+  now: number
+): { read: boolean; reason: string; changed: boolean } {
+  let changed = false;
+  if (t) {
+    if (t.mtimeMs !== st.seenMtimeMs || t.size !== st.seenSize) {
+      changed = st.seenMtimeMs !== -1;
+      st.seenMtimeMs = t.mtimeMs;
+      st.seenSize = t.size;
+      st.nextReadAt = 0; // new activity: the next quiet spell gets a fresh look
+    }
+    if (t.tailError) {
+      return now >= st.nextReadAt
+        ? { read: true, reason: "transcript ends in an error", changed }
+        : { read: false, reason: "transcript ends in an error; screen showed none, re-read later", changed };
+    }
+    if (now - t.mtimeMs < ACTIVE_MS) return { read: false, reason: "working", changed };
+    return now >= st.nextReadAt
+      ? { read: true, reason: "quiet", changed }
+      : { read: false, reason: "quiet; already read", changed };
+  }
+  return now >= st.nextReadAt
+    ? { read: true, reason: "no transcript; due", changed }
+    : { read: false, reason: "no transcript; backing off", changed };
+}
+
+/** An earlier incident is over when the transcript has moved on and its last
+ *  user/assistant entry is a normal assistant reply. A user entry is not
+ *  enough: the recovery message typed by this watcher writes one. */
+export function incidentOver(changed: boolean, t: TranscriptSignal | null): boolean {
+  return changed && t !== null && t.assistantOk;
+}
+
+/** Record a screen read: when to read next. */
+export function afterRead(
+  st: ReadGateState,
+  tail: string,
+  foundError: boolean,
+  hasTranscript: boolean,
+  now: number,
+  intervalMs: number
+): void {
+  const hash = crypto.createHash("sha1").update(tail).digest("hex");
+  if (foundError) {
+    st.step = 0;
+    st.nextReadAt = 0;
+  } else if (hasTranscript) {
+    st.nextReadAt = now + SAFETY_REREAD_MS;
+  } else {
+    st.step = hash === st.lastTailHash ? Math.min(st.step + 1, 12) : 0;
+    const delay = st.step === 0 ? 0 : Math.min(intervalMs * 2 ** (st.step - 1), MAX_BACKOFF_MS);
+    // A few seconds of slack so timer jitter does not skip an extra tick.
+    st.nextReadAt = delay === 0 ? 0 : now + delay - 5000;
+  }
+  st.lastTailHash = hash;
+}
+
+const TRANSCRIPT_TAIL_BYTES = 128 * 1024;
+const AUTO_MODE_STOP = /so\s+auto\s+mode\s+cannot\s+determine\s+the\s+safety/i;
+
+/** Cheap file check: size, mtime, and whether the last user/assistant entry
+ *  is an error. Null when there is no readable transcript. */
+export function transcriptSignal(file: string | null | undefined): TranscriptSignal | null {
+  if (!file) return null;
+  let fd: number | null = null;
+  try {
+    const st = fs.statSync(file);
+    const len = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, st.size - len);
+    const lines = buf.toString("utf8").split("\n");
+    let tailError = false;
+    let assistantOk = false;
+    // The first line may be cut off; it is only parsed if nothing later is.
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const l = lines[i].trim();
+      if (!l) continue;
+      let d: any;
+      try {
+        d = JSON.parse(l);
+      } catch {
+        continue;
+      }
+      if (d?.type !== "assistant" && d?.type !== "user") continue;
+      if (d.type === "assistant") {
+        tailError = d.isApiErrorMessage === true;
+        assistantOk = !tailError;
+      } else {
+        const c = d.message?.content;
+        tailError = AUTO_MODE_STOP.test(typeof c === "string" ? c : JSON.stringify(c ?? ""));
+      }
+      break;
+    }
+    return { mtimeMs: st.mtimeMs, size: st.size, tailError, assistantOk };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+// ---- Reading many iTerm2 screens with one osascript --------------------------
+
+const FIELD = String.fromCharCode(30);
+const RECORD = String.fromCharCode(31);
+
+/** One script that returns the last ~3000 characters of each wanted tty.
+ *  The separators are built outside the tell block (see scheduler.ts,
+ *  itermKeystrokeScript). */
+export function itermTailsScript(ttys: string[]): string {
+  const list = ttys.map((t) => `"${escapeForAppleScript(t)}"`).join(", ");
+  return `set d to (character id 30)
+set r to (character id 31)
+set wanted to {${list}}
+set out to ""
+tell application "iTerm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        try
+          set ty to (tty of s)
+          if wanted contains ty then
+            set c to (contents of s)
+            set n to (count of c)
+            if n > 3000 then set c to (text (n - 2999) thru n of c)
+            set out to out & ty & d & c & r
+          end if
+        end try
+      end repeat
+    end repeat
+  end repeat
+end tell
+return out`;
+}
+
+export function parseItermTails(raw: string): Map<string, string> {
+  const m = new Map<string, string>();
+  for (const rec of raw.split(RECORD)) {
+    const i = rec.indexOf(FIELD);
+    if (i < 0) continue;
+    const tty = rec.slice(0, i).trim();
+    const body = rec.slice(i + 1);
+    if (tty.startsWith("/dev/")) {
+      m.set(tty, body.length > SCROLLBACK_TAIL_CHARS ? body.slice(-SCROLLBACK_TAIL_CHARS) : body);
+    }
+  }
+  return m;
+}
+
+const READ_SOFT_LIMIT_MS = 15_000;
 
 function logLine(line: string): void {
   try {
@@ -260,51 +471,39 @@ export function detectError(scrollback: string): { pattern: RegExp; signature: s
 }
 
 function fireDesktopNotification(role: string, message: string): void {
-  try {
-    const title = "ClaudeLink Recovery Watcher";
-    const subtitle = role;
-    const script = `display notification "${escapeForAppleScript(message)}" with title "${escapeForAppleScript(title)}" subtitle "${escapeForAppleScript(subtitle)}"`;
-    execFileSync("osascript", ["-e", script], {
-      timeout: 2000,
-      stdio: ["ignore", "ignore", "ignore"],
-    });
-  } catch {
-    // notification is best-effort
-  }
+  notifyAsync(message, "ClaudeLink Recovery Watcher", role);
 }
 
-function selectCandidates(db: Database.Database): NudgeCandidate[] {
+type WatchCandidate = NudgeCandidate & { transcript_path: string | null };
+
+function selectCandidates(db: Database.Database): WatchCandidate[] {
   // Watch live agents with a known TTY and terminal_app. Unlike the
   // auto-nudge scheduler, we don't filter on autonomous_reply (a stuck
   // advisor still benefits from a recovery nudge) and we don't require
   // unread mail (the recovery message itself is the trigger, not an inbox).
   const rows = db
     .prepare(
-      `SELECT id, role, tty, terminal_app, pane_id, pid, last_seen
+      `SELECT id, role, tty, terminal_app, pane_id, pid, last_seen, transcript_path
        FROM agents
        WHERE tty IS NOT NULL
          AND terminal_app IS NOT NULL`
     )
-    .all() as NudgeCandidate[];
+    .all() as WatchCandidate[];
   return rows.filter((c) => isAgentAlive(c));
 }
 
 export interface RecoveryWatcherHandle {
   reschedule: () => void;
   stop: () => void;
-  tickNow: () => { checked: number; fired: number; suppressed: number; escalated: number };
+  tickNow: () => Promise<{ checked: number; fired: number; suppressed: number; escalated: number }>;
 }
 
 export function startRecoveryWatcher(): RecoveryWatcherHandle {
   let db: Database.Database | null = null;
   let timer: NodeJS.Timeout | null = null;
-  // Re-entrancy guard. captureScrollback() uses execFileSync with a 3s
-  // timeout; on a 14-agent fleet under iTerm2-unresponsive conditions
-  // (osascript ETIMEDOUT) a single tick can take 40+ seconds. The
-  // setInterval doesn't know or care, and would happily fire the next
-  // tick on top, blocking the event loop further. The flag is checked at
-  // the head of every tick — if a previous tick is still in flight, the
-  // new one logs and returns immediately.
+  // Re-entrancy guard. A tick awaits one batched screen read (up to
+  // READ_SOFT_LIMIT_MS) and possibly keystrokes; setInterval does not wait
+  // for it, so a slow tick must not overlap the next one.
   let tickInProgress = false;
   const state = new Map<string, AgentState>();
 
@@ -316,13 +515,19 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
   const getState = (id: string): AgentState => {
     let s = state.get(id);
     if (!s) {
-      s = { lastSignature: null, lastFiredAt: 0, consecutiveFires: 0, escalated: false };
+      s = {
+        lastSignature: null,
+        lastFiredAt: 0,
+        consecutiveFires: 0,
+        escalated: false,
+        gate: newGateState(),
+      };
       state.set(id, s);
     }
     return s;
   };
 
-  const tick = (): { checked: number; fired: number; suppressed: number; escalated: number } => {
+  const tick = async (): Promise<{ checked: number; fired: number; suppressed: number; escalated: number }> => {
     const summary = { checked: 0, fired: 0, suppressed: 0, escalated: 0 };
     if (tickInProgress) {
       logLine(`skip-tick: previous tick still in flight`);
@@ -330,19 +535,19 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
     }
     tickInProgress = true;
     try {
-      return runTickBody(summary);
+      return await runTickBody(summary);
     } finally {
       tickInProgress = false;
     }
   };
 
-  const runTickBody = (summary: { checked: number; fired: number; suppressed: number; escalated: number }) => {
+  const runTickBody = async (summary: { checked: number; fired: number; suppressed: number; escalated: number }) => {
     const settings = readRecoveryWatcherSettings();
     if (!settings.enabled) {
       return summary;
     }
 
-    let candidates: NudgeCandidate[];
+    let candidates: WatchCandidate[];
     try {
       candidates = selectCandidates(openDb());
     } catch (e: any) {
@@ -352,13 +557,50 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
 
     const now = Date.now();
     const cooldownMs = settings.cooldownMin * 60 * 1000;
+    const intervalMs = settings.intervalSec * 1000;
 
+    // Forget agents that are gone.
+    const liveIds = new Set(candidates.map((c) => c.id));
+    for (const id of state.keys()) if (!liveIds.has(id)) state.delete(id);
+
+    // Gate first: only terminals that may be stuck get a screen read.
+    const due: { c: WatchCandidate; hasTranscript: boolean }[] = [];
     for (const c of candidates) {
+      const t = transcriptSignal(c.transcript_path);
+      const s = getState(c.id);
+      const g = readGate(s.gate, t, now);
+      // Working terminals are not read any more, so the "no error visible"
+      // reset below would not run for them: reset here when the agent has
+      // answered normally since the last incident.
+      if (incidentOver(g.changed, t) && (s.consecutiveFires > 0 || s.escalated || s.lastSignature)) {
+        logLine(`reset role=${c.role} (agent answered since the last incident)`);
+        s.consecutiveFires = 0;
+        s.escalated = false;
+        s.lastSignature = null;
+      }
+      if (g.read) due.push({ c, hasTranscript: t !== null });
+    }
+
+    // One osascript for every iTerm2 terminal that is due.
+    const itermDue = due.filter((d) => (d.c.terminal_app || "").toLowerCase() === "iterm2");
+    let tails = new Map<string, string>();
+    if (itermDue.length > 0) {
+      const r = await runOsascript(itermTailsScript(itermDue.map((d) => d.c.tty)), {
+        label: "rw-read",
+        softLimitMs: READ_SOFT_LIMIT_MS,
+      });
+      if (r.kind === "ok") tails = parseItermTails(r.stdout);
+      else logLine(`read-skipped terminals=${itermDue.length} result=${r.kind}`);
+    }
+
+    for (const { c, hasTranscript } of due) {
       summary.checked++;
-      const scrollback = captureScrollback(c);
+      const iterm = (c.terminal_app || "").toLowerCase() === "iterm2";
+      const scrollback = iterm ? tails.get(c.tty) ?? null : captureScrollback(c);
       if (scrollback === null) continue;
 
       const detected = detectError(scrollback);
+      afterRead(getState(c.id).gate, scrollback, detected !== null, hasTranscript, now, intervalMs);
       if (!detected) {
         // No error visible: reset the consecutive-fire counter so the agent
         // can be nudged again the next time something goes wrong.
@@ -400,14 +642,16 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
       }
 
       // Fire the recovery nudge.
-      const result = injectKeystroke(c, settings.recoveryMessage);
-      if (result === "ok") {
+      const result = await injectKeystrokeAsync(c, settings.recoveryMessage);
+      // "unknown" may well have typed the message: count it as fired so the
+      // next tick does not type it a second time.
+      if (result === "ok" || result === "unknown") {
         summary.fired++;
         s.lastSignature = detected.signature;
         s.lastFiredAt = now;
         s.consecutiveFires++;
         logLine(
-          `fired role=${c.role} tty=${c.tty} terminal_app=${c.terminal_app} signature=${detected.signature} consecutive=${s.consecutiveFires} pattern=${detected.pattern.source}`
+          `fired role=${c.role} tty=${c.tty} terminal_app=${c.terminal_app} result=${result} signature=${detected.signature} consecutive=${s.consecutiveFires} pattern=${detected.pattern.source}`
         );
       } else {
         logLine(
@@ -415,7 +659,6 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
         );
       }
     }
-    tickInProgress = false;
     return summary;
   };
 
@@ -431,11 +674,7 @@ export function startRecoveryWatcher(): RecoveryWatcherHandle {
     }
     const ms = settings.intervalSec * 1000;
     timer = setInterval(() => {
-      try {
-        tick();
-      } catch (e: any) {
-        logLine(`tick-uncaught: ${e?.message ?? String(e)}`);
-      }
+      tick().catch((e: any) => logLine(`tick-uncaught: ${e?.message ?? String(e)}`));
     }, ms);
     logLine(
       `reschedule: enabled, intervalSec=${settings.intervalSec}, cooldownMin=${settings.cooldownMin}, escalateAfter=${settings.escalateAfter}`
