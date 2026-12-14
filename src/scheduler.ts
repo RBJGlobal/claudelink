@@ -141,6 +141,12 @@ export function injectKeystroke(c: NudgeCandidate, text: string): "ok" | "skip" 
 // "character" is resolved against iTerm2's dictionary, and the Command Center
 // log showed that compile failing at times ("Expected , but found class
 // name"); outside the block it is plain AppleScript.
+//
+// The Enter goes in a second write, half a second after the text. Codex CLI
+// treats an Enter that follows typed text within a short window as part of
+// a paste and inserts a line break instead of submitting; with 50 ms the
+// text stayed unsubmitted in a Codex 0.177 prompt.
+export const KEYSTROKE_ENTER_DELAY_S = 0.5;
 export function itermKeystrokeScript(tty: string, text: string): string {
   return `set cr to (character id 13)
       tell application "iTerm2"
@@ -149,7 +155,7 @@ export function itermKeystrokeScript(tty: string, text: string): string {
             repeat with s in sessions of t
               if (tty of s) is "${escapeForAppleScript(tty)}" then
                 tell s to write text "${escapeForAppleScript(text)}" without newline
-                delay 0.05
+                delay ${KEYSTROKE_ENTER_DELAY_S}
                 tell s to write text cr without newline
               end if
             end repeat

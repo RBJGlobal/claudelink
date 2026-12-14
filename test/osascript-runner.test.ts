@@ -393,3 +393,13 @@ test("an agent registered without terminal_app is looked up in iTerm2 by tty, an
     osa.__setOsaSpawnForTests(null);
   }
 });
+
+test("the keystroke script sends Enter as a separate write half a second after the text", async () => {
+  const sch = await import("../src/scheduler.js");
+  const s = sch.itermKeystrokeScript("/dev/ttys014", "check for updates");
+  const textAt = s.indexOf('write text "check for updates" without newline');
+  const delayAt = s.indexOf(`delay ${sch.KEYSTROKE_ENTER_DELAY_S}`);
+  const enterAt = s.indexOf("write text cr without newline");
+  assert.ok(textAt > 0 && delayAt > textAt && enterAt > delayAt, "text, then delay, then Enter");
+  assert.ok(sch.KEYSTROKE_ENTER_DELAY_S >= 0.3, "long enough that Codex does not treat Enter as part of a paste");
+});
