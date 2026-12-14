@@ -315,3 +315,81 @@ test("transcriptSignal skips a first line cut off by the tail window", async () 
   assert.equal(s.tailError, false);
   assert.equal(s.assistantOk, true);
 });
+
+test("an agent registered without terminal_app is looked up in iTerm2 by tty, and the answer is cached", async () => {
+  const osa = await load();
+  const sch = await import("../src/scheduler.js");
+  const fakes: Fake[] = [];
+  const scripts: string[] = [];
+  osa.__setOsaSpawnForTests((args: string[]) => {
+    scripts.push(args[1]);
+    const f = makeFake();
+    fakes.push(f);
+    return f as any;
+  });
+  try {
+    const cache = new Map();
+    const codex = { id: "a", role: "Codex seat", tty: "/dev/ttys014", terminal_app: null, pane_id: null, pid: 1 };
+    const now = 1_000_000;
+
+    // A stored terminal_app wins with no lookup.
+    assert.equal(await sch.resolveTerminalApp({ ...codex, terminal_app: "tmux" }, cache, now), "tmux");
+    assert.equal(fakes.length, 0);
+
+    // NULL: one lookup, keyed to the terminal, matched by tty.
+    const p = sch.resolveTerminalApp(codex, cache, now);
+    await tick();
+    assert.equal(fakes.length, 1);
+    assert.match(scripts[0], /tty of s\) is "\/dev\/ttys014"/);
+    fakes[0].finish(0, "iterm2\n");
+    assert.equal(await p, "iterm2");
+
+    // Positive answer reused: no second osascript, even much later.
+    assert.equal(await sch.resolveTerminalApp(codex, cache, now + 3_600_000), "iterm2");
+    assert.equal(fakes.length, 1);
+
+    // Negative answer for another tty: cached until the retry window passes.
+    const other = { ...codex, tty: "/dev/ttys020" };
+    const n1 = sch.resolveTerminalApp(other, cache, now);
+    await tick();
+    fakes[1].finish(0, "\n");
+    assert.equal(await n1, null);
+    assert.equal(await sch.resolveTerminalApp(other, cache, now + sch.TTY_LOOKUP_RETRY_MS - 1), null);
+    assert.equal(fakes.length, 2, "no lookup inside the retry window");
+    const n2 = sch.resolveTerminalApp(other, cache, now + sch.TTY_LOOKUP_RETRY_MS);
+    await tick();
+    assert.equal(fakes.length, 3, "looked up again after the retry window");
+    fakes[2].finish(1);
+    assert.equal(await n2, null, "an osascript error counts as not found");
+
+    // The same tty under a different agent id (re-registration, reused
+    // tty) is looked up afresh.
+    const n3 = sch.resolveTerminalApp({ ...codex, id: "b" }, cache, now);
+    await tick();
+    assert.equal(fakes.length, 4, "a new agent on the same tty is looked up again");
+    fakes[3].finish(0, "\n");
+    assert.equal(await n3, null);
+
+    // A lookup past its soft limit is reported pending and not cached.
+    const slow = { ...codex, id: "c", tty: "/dev/ttys021" };
+    const pending = sch.resolveTerminalApp(slow, cache, now, 20);
+    await tick();
+    assert.equal(fakes.length, 5);
+    assert.equal(await pending, sch.LOOKUP_PENDING);
+    assert.equal(await sch.resolveTerminalApp(slow, cache, now, 20), sch.LOOKUP_PENDING, "busy while the first one runs");
+    assert.equal(fakes.length, 5, "no second osascript for a busy terminal");
+    fakes[4].finish(0, "iterm2\n");
+    await tick();
+    const again = sch.resolveTerminalApp(slow, cache, now);
+    await tick();
+    assert.equal(fakes.length, 6, "not cached, so looked up again");
+    fakes[5].finish(0, "iterm2\n");
+    assert.equal(await again, "iterm2");
+
+    // No tty: nothing to look up.
+    assert.equal(await sch.resolveTerminalApp({ ...codex, tty: "" }, cache, now), null);
+    assert.equal(fakes.length, 6);
+  } finally {
+    osa.__setOsaSpawnForTests(null);
+  }
+});

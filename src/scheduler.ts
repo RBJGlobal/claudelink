@@ -158,6 +158,77 @@ export function itermKeystrokeScript(tty: string, text: string): string {
       end tell`;
 }
 
+// Some agents register with terminal_app NULL even though they run in
+// iTerm2: Codex runs its MCP servers inside a shared background daemon, and
+// the registration-time iTerm2 lookup does not succeed from there. The
+// Command Center asks iTerm2 itself, by tty, before giving up on such an
+// agent. Prints "iterm2" when a session owns the tty, nothing otherwise.
+// The "is running" check keeps the lookup from launching iTerm2 when it is
+// closed (for an agent that runs in some other terminal).
+export function itermOwnsTtyScript(tty: string): string {
+  return `set found to ""
+      if application "iTerm2" is running then
+        tell application "iTerm2"
+          repeat with w in windows
+            repeat with t in tabs of w
+              repeat with s in sessions of t
+                if (tty of s) is "${escapeForAppleScript(tty)}" then set found to "iterm2"
+              end repeat
+            end repeat
+          end repeat
+        end tell
+      end if
+      return found`;
+}
+
+// A negative or failed lookup is retried after this long, so a terminal
+// that moves into iTerm2 (or an iTerm2 that was not running) is picked up.
+export const TTY_LOOKUP_RETRY_MS = 10 * 60_000;
+
+export interface TtyLookupEntry {
+  app: "iterm2" | null;
+  checkedAt: number;
+}
+
+// Returned while a lookup could not run or finish this tick (too many
+// osascripts in flight, or the lookup is still running). Nothing is cached
+// and nothing is typed; the next tick tries again.
+export const LOOKUP_PENDING = "lookup-pending";
+
+// Returns the terminal app to dispatch with. A stored terminal_app always
+// wins. For NULL, the answer is cached per agent and tty (a re-registered
+// agent or a reused tty gets a fresh lookup): a positive answer is reused,
+// a negative or failed one until TTY_LOOKUP_RETRY_MS has passed.
+export async function resolveTerminalApp(
+  c: NudgeCandidate,
+  cache: Map<string, TtyLookupEntry>,
+  now = Date.now(),
+  softLimitMs = 10_000
+): Promise<string | null> {
+  if (c.terminal_app) return c.terminal_app;
+  if (!c.tty) return null;
+  const cacheKey = `${c.id}|${c.tty}`;
+  const hit = cache.get(cacheKey);
+  if (hit && (hit.app === "iterm2" || now - hit.checkedAt < TTY_LOOKUP_RETRY_MS)) {
+    return hit.app;
+  }
+  const r = await runOsascript(itermOwnsTtyScript(c.tty), {
+    label: "tty-lookup",
+    softLimitMs,
+    key: `tty:${c.tty}`,
+  });
+  if (r.kind === "busy" || r.kind === "abandoned") {
+    // Not cached: try again next tick.
+    return LOOKUP_PENDING;
+  }
+  const app = r.kind === "ok" && r.stdout.trim() === "iterm2" ? "iterm2" : null;
+  cache.set(cacheKey, { app, checkedAt: now });
+  logLine(
+    `tty-lookup role=${c.role} tty=${c.tty} result=${app ?? "none"}${r.kind === "error" ? ` error="osascript exit ${r.code}: ${r.stderr.trim()}"` : ""}`
+  );
+  return app;
+}
+
 // How long the background jobs wait for a keystroke before reporting
 // "unknown". The osascript is NOT killed at this point (that leaks a
 // window-server port each time); it is left to finish, and no other
@@ -327,6 +398,8 @@ export function startScheduler(): SchedulerHandle {
   // In-memory only: a Command Center restart forgets it, which allows at
   // most MAX_UNANSWERED_NUDGES more attempts per terminal.
   const nudgeStates = new Map<string, NudgeState>();
+  // tty -> iTerm2 ownership, for agents registered without terminal_app.
+  const ttyLookups = new Map<string, TtyLookupEntry>();
 
   const openDb = (): Database.Database => {
     if (!db) db = new Database(DB_PATH, { readonly: true });
@@ -423,7 +496,15 @@ export function startScheduler(): SchedulerHandle {
         );
       }
 
-      const result = await injectKeystrokeAsync(c, NUDGE_TEXT);
+      const app = await resolveTerminalApp(c, ttyLookups);
+      if (app === LOOKUP_PENDING) {
+        // Nothing typed and no attempt counted; tried again next tick.
+        summary.skipped++;
+        logLine(`skip role=${c.role} tty=${c.tty} reason="tty-lookup pending"`);
+        continue;
+      }
+      const target = app === c.terminal_app ? c : { ...c, terminal_app: app };
+      const result = await injectKeystrokeAsync(target, NUDGE_TEXT);
       // "ok" and "unknown" may both have typed into the terminal, so both
       // count toward the limit. "fail" and "skip" typed nothing.
       if (state && (result === "ok" || result === "unknown")) {
@@ -433,7 +514,7 @@ export function startScheduler(): SchedulerHandle {
       if (result === "ok") {
         summary.fired++;
         logLine(
-          `fired role=${c.role} tty=${c.tty} terminal_app=${c.terminal_app}`
+          `fired role=${c.role} tty=${c.tty} terminal_app=${target.terminal_app}${target === c ? "" : " (looked up by tty)"}`
         );
       } else if (result === "skip") {
         summary.skipped++;
