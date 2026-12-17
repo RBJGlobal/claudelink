@@ -26,6 +26,27 @@ import {
   type SupervisorEnv,
 } from "./proxy-supervisor.js";
 
+import {
+  serverLaunch,
+  hookCommand,
+  isOurHookCommand,
+  commandLine,
+  upsertHook,
+  rewriteCodexToml,
+  isReplaceableClaudeEntry,
+  sameLaunch,
+} from "./launch-paths.js";
+
+// The user-scope MCP server entry Claude Code keeps in ~/.claude.json.
+function readClaudeUserServer(): any {
+  try {
+    const d = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".claude.json"), "utf-8"));
+    return d?.mcpServers?.claudelink ?? null;
+  } catch {
+    return null;
+  }
+}
+
 const NEXUS_DIR = path.join(os.homedir(), ".claudelink");
 
 const MCP_SERVER_CONFIG = {
@@ -174,9 +195,49 @@ function installAgentsMd(scope: "global" | "project") {
 
 function addCodexMcp(scope: "global" | "project"): boolean {
   if (scope === "global") {
-    const { execSync } = require("child_process");
+    const { execFileSync } = require("child_process");
+    const launch = serverLaunch();
+    // An existing entry is edited in place: `codex mcp remove` would also drop
+    // the user's per-tool settings under [mcp_servers.claudelink.tools.*].
+    const tomlPath = path.join(os.homedir(), ".codex", "config.toml");
+    if (fs.existsSync(tomlPath)) {
+      const before = fs.readFileSync(tomlPath, "utf-8");
+      const r = rewriteCodexToml(before, launch);
+      if (r && "refused" in r) {
+        console.log(`
+  ${tomlPath} was left unchanged: ${r.refused}.
+  To start ClaudeLink with this Node, set these two lines in its
+  [mcp_servers.claudelink] table yourself:
+
+    command = ${JSON.stringify(launch.command)}
+    args = [${launch.args.map((a) => JSON.stringify(a)).join(", ")}]
+`);
+        return false;
+      }
+      if (r) {
+        if (!r.changed) {
+          console.log(`  ${tomlPath} already starts ClaudeLink with this Node`);
+          return true;
+        }
+        // Write through a link (dotfiles setups) and keep the file's mode:
+        // config.toml can hold tokens and may be private to the user.
+        const target = fs.realpathSync(tomlPath);
+        const mode = fs.statSync(target).mode & 0o777;
+        const backup = `${tomlPath}.bak-${Date.now()}`;
+        fs.copyFileSync(target, backup);
+        fs.chmodSync(backup, mode);
+        const tmp = target + ".tmp";
+        fs.writeFileSync(tmp, r.text, { mode });
+        fs.chmodSync(tmp, mode);
+        fs.renameSync(tmp, target);
+        console.log(`  Updated the claudelink command in ${tomlPath} (backup: ${backup})`);
+        return true;
+      }
+    }
     try {
-      execSync("codex mcp add claudelink -- claudelink-server", { stdio: "inherit" });
+      execFileSync("codex", ["mcp", "add", "claudelink", "--", launch.command, ...launch.args], {
+        stdio: "inherit",
+      });
       return true;
     } catch {
       console.log(`
@@ -185,7 +246,8 @@ function addCodexMcp(scope: "global" | "project"): boolean {
   Add this block to ~/.codex/config.toml manually (create the file if needed):
 
     [mcp_servers.claudelink]
-    command = "claudelink-server"
+    command = ${JSON.stringify(launch.command)}
+    args = [${launch.args.map((a) => JSON.stringify(a)).join(", ")}]
       `);
       return false;
     }
@@ -245,6 +307,11 @@ function addGeminiMcp(scope: "global" | "project"): boolean {
     fs.mkdirSync(geminiDir, { recursive: true });
   }
   const settingsPath = path.join(geminiDir, "settings.json");
+  // Global config names Node and the script by absolute path (works even when
+  // Gemini was started from a terminal without Node on PATH). A project file
+  // may be shared, so it keeps the bare command.
+  const geminiEntry =
+    scope === "global" ? { command: serverLaunch().command, args: serverLaunch().args } : { command: "claudelink-server" };
 
   let settings: any = {};
   if (fs.existsSync(settingsPath)) {
@@ -252,12 +319,12 @@ function addGeminiMcp(scope: "global" | "project"): boolean {
       settings = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
     } catch {
       console.log(`  Warning: could not parse ${settingsPath} — leaving file alone, paste this manually:`);
-      console.log(`    "mcpServers": { "claudelink": { "command": "claudelink-server" } }`);
+      console.log(`    "mcpServers": { "claudelink": ${JSON.stringify(geminiEntry)} }`);
       return false;
     }
   }
   if (!settings.mcpServers) settings.mcpServers = {};
-  settings.mcpServers["claudelink"] = { command: "claudelink-server" };
+  settings.mcpServers["claudelink"] = geminiEntry;
 
   const tmp = settingsPath + ".tmp";
   fs.writeFileSync(tmp, JSON.stringify(settings, null, 2) + "\n");
@@ -294,15 +361,20 @@ function installGooseHints(scope: "global" | "project") {
   }
 }
 
-const GOOSE_EXTENSION_BLOCK = `extensions:
-  claudelink:
-    name: ClaudeLink
-    cmd: claudelink-server
-    args: []
-    enabled: true
-    type: stdio
-    timeout: 300
-`;
+function gooseExtensionLines(indent: string): string {
+  const launch = serverLaunch();
+  return [
+    `claudelink:`,
+    `  name: ClaudeLink`,
+    `  cmd: ${JSON.stringify(launch.command)}`,
+    `  args: [${launch.args.map((a) => JSON.stringify(a)).join(", ")}]`,
+    `  enabled: true`,
+    `  type: stdio`,
+    `  timeout: 300`,
+  ]
+    .map((l) => indent + l)
+    .join("\n");
+}
 
 function addGooseMcp(_scope: "global" | "project"): boolean {
   // Goose uses a global config file at ~/.config/goose/config.yaml.
@@ -314,15 +386,32 @@ function addGooseMcp(_scope: "global" | "project"): boolean {
     if (!fs.existsSync(gooseConfigDir)) {
       fs.mkdirSync(gooseConfigDir, { recursive: true });
     }
-    fs.writeFileSync(configPath, GOOSE_EXTENSION_BLOCK);
+    fs.writeFileSync(configPath, "extensions:\n" + gooseExtensionLines("  ") + "\n");
     console.log(`  Created ${configPath} with claudelink extension`);
     return true;
   }
 
   const existing = fs.readFileSync(configPath, "utf-8");
-  if (existing.includes("claudelink:") && existing.includes("claudelink-server")) {
-    console.log(`  ${configPath} already has claudelink extension`);
+  const launch = serverLaunch();
+  const hasEntry =
+    existing.includes("claudelink:") &&
+    (existing.includes("claudelink-server") || /claudelink[^\\/\n]*[\\/]bin[\\/]server\.js/i.test(existing));
+  // Goose may re-save the file with the values unquoted.
+  const mentions = (v: string) => existing.includes(JSON.stringify(v)) || existing.split("\n").some((l) => l.includes(v));
+  if (hasEntry && mentions(launch.command) && mentions(launch.args[0])) {
+    console.log(`  ${configPath} already starts ClaudeLink with this Node`);
     return true;
+  }
+  if (hasEntry) {
+    // Not edited without a YAML parser; say exactly what to change.
+    console.log(`
+  ${configPath} has a claudelink extension that does not start ClaudeLink
+  with this Node. Set these two lines in it:
+
+    cmd: ${JSON.stringify(launch.command)}
+    args: [${launch.args.map((a) => JSON.stringify(a)).join(", ")}]
+`);
+    return false;
   }
 
   // File exists but no claudelink extension. Don't risk corrupting valid YAML
@@ -332,16 +421,10 @@ function addGooseMcp(_scope: "global" | "project"): boolean {
   existing 'extensions:' section (or at the top of the file if there isn't
   one yet):
 
-    claudelink:
-      name: ClaudeLink
-      cmd: claudelink-server
-      args: []
-      enabled: true
-      type: stdio
-      timeout: 300
+${gooseExtensionLines("    ")}
 
   Or run \`goose configure\` and select Add Extension > Command-line Extension
-  with name "claudelink" and command "claudelink-server".
+  with name "claudelink" and command: ${commandLine(serverLaunch().command, serverLaunch().args)}
     `);
   return false;
 }
@@ -359,6 +442,20 @@ function initProject(clients: Client[]) {
   const cwd = process.cwd();
   const mcpJsonPath = path.join(cwd, ".mcp.json");
 
+  const real = (p: string) => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  if (real(cwd) === real(os.homedir())) {
+    console.log(`  Note: you are in your home folder. A project setup here only applies
+  to Claude Code sessions started in this exact folder. To set up ClaudeLink
+  for every project, run:  claudelink init --global
+`);
+  }
+
   // Create ~/.claudelink directory (always)
   if (!fs.existsSync(NEXUS_DIR)) {
     fs.mkdirSync(NEXUS_DIR, { recursive: true });
@@ -373,13 +470,23 @@ function initProject(clients: Client[]) {
       try {
         const content = fs.readFileSync(mcpJsonPath, "utf-8");
         mcpConfig = JSON.parse(content);
+        if (!mcpConfig || typeof mcpConfig !== "object" || Array.isArray(mcpConfig)) {
+          throw new Error("top level is not an object");
+        }
         if (!mcpConfig.mcpServers) {
           mcpConfig.mcpServers = {};
         }
         console.log(`  Found existing .mcp.json`);
-      } catch {
-        console.log(`  Warning: Could not parse existing .mcp.json, creating fresh one`);
-        mcpConfig = { mcpServers: {} };
+      } catch (e: any) {
+        // Never replace a file we cannot read: it may list other MCP servers.
+        console.log(`  Could not parse ${mcpJsonPath}: ${e?.message ?? e}
+  Refusing to overwrite it. Fix the JSON by hand, or add this entry to its
+  "mcpServers" object, then run claudelink init again:
+
+    "claudelink": { "type": "stdio", "command": "claudelink-server" }
+`);
+        process.exitCode = 1;
+        return;
       }
     }
 
@@ -424,8 +531,11 @@ function initProject(clients: Client[]) {
   }
   lines.push("");
   lines.push("  Next steps:");
+  lines.push("    - Open a NEW terminal window or tab before starting your AI client.");
+  lines.push("      A terminal opened before Node was installed (for example with nvm)");
+  lines.push("      cannot find claudelink-server, and restarting the client there is not enough.");
   if (clients.includes("claude")) {
-    lines.push("    - Restart Claude Code in your terminals; tell it 'register as a developer'");
+    lines.push("    - Start Claude Code in that new terminal; tell it 'register as a developer'");
   }
   if (clients.includes("codex")) {
     lines.push("    - Restart Codex CLI in your terminals; it will pick up AGENTS.md and the MCP server");
@@ -441,6 +551,50 @@ function initProject(clients: Client[]) {
   console.log(lines.join("\n") + "\n");
 }
 
+// Registers ClaudeLink as a user-scope server in Claude Code. An entry that
+// ClaudeLink wrote earlier (bare command, or an older Node path) is replaced;
+// an entry the user customized is left alone with instructions printed.
+function registerClaudeGlobal(): boolean {
+  const { execFileSync } = require("child_process");
+  const launch = serverLaunch();
+  const manual = `claude mcp add --scope user claudelink -- ${commandLine(launch.command, launch.args)}`;
+  const existing = readClaudeUserServer();
+  if (existing && sameLaunch(existing, launch)) {
+    console.log("  Claude Code already starts ClaudeLink with this Node");
+    return true;
+  }
+  if (existing && !isReplaceableClaudeEntry(existing)) {
+    console.log(`
+  Claude Code already has a customized "claudelink" server entry; leaving it as is.
+  To use this Node and ClaudeLink, replace it with:
+
+    claude mcp remove --scope user claudelink
+    ${manual}
+`);
+    return false;
+  }
+  try {
+    if (existing) {
+      execFileSync("claude", ["mcp", "remove", "--scope", "user", "claudelink"], { stdio: "ignore" });
+    }
+    execFileSync(
+      "claude",
+      ["mcp", "add", "--scope", "user", "claudelink", "--", launch.command, ...launch.args],
+      { stdio: "inherit" }
+    );
+    return true;
+  } catch {
+    console.log(`
+  Could not run "claude mcp add" automatically.
+
+  Run this command manually to add ClaudeLink globally for Claude Code:
+
+    ${manual}
+      `);
+    return false;
+  }
+}
+
 function initGlobal(clients: Client[]) {
   // Create ~/.claudelink directory (always)
   if (!fs.existsSync(NEXUS_DIR)) {
@@ -452,21 +606,7 @@ function initGlobal(clients: Client[]) {
   let codexMcpOk = false;
 
   if (clients.includes("claude")) {
-    const { execSync } = require("child_process");
-    try {
-      execSync("claude mcp add --scope user claudelink -- claudelink-server", {
-        stdio: "inherit",
-      });
-      claudeMcpOk = true;
-    } catch {
-      console.log(`
-  Could not run "claude mcp add" automatically.
-
-  Run this command manually to add ClaudeLink globally for Claude Code:
-
-    claude mcp add --scope user claudelink -- claudelink-server
-      `);
-    }
+    claudeMcpOk = registerClaudeGlobal();
     installClaudeMd("global");
   }
 
@@ -505,6 +645,12 @@ function initGlobal(clients: Client[]) {
     lines.push("    - ~/.config/goose/.goosehints: multi-agent instructions");
   }
   lines.push("");
+  lines.push(`  Started with: ${process.execPath}`);
+  lines.push("  If you switch Node versions later (for example with nvm), run");
+  lines.push("  claudelink init --global again under the new version. `claudelink doctor` checks this.");
+  lines.push("");
+  lines.push("  Next: open a NEW terminal window or tab, then start your AI client.");
+  lines.push("");
   lines.push(`  Data stored in: ${NEXUS_DIR}/nexus.db`);
   console.log(lines.join("\n") + "\n");
 }
@@ -532,6 +678,7 @@ function showHelp() {
     claudelink init --all --global        All four clients, globally
 
     status                     Show registered agents and their status
+    doctor                     Check that your AI clients and hooks can start ClaudeLink
     ui                         Launch the Command Center UI in your browser
     ui --stop                  Stop the Command Center UI
     install-hooks              Install Stop + UserPromptSubmit hooks for autonomous replies (project)
@@ -573,17 +720,10 @@ function showHelp() {
 const STOP_HOOK_BIN = "claudelink-stop-hook";
 const PROMPT_HOOK_BIN = "claudelink-prompt-hook";
 
+// Hook commands name Node and the script by absolute path (see
+// launch-paths.ts): an absolute script path alone still needs `node` on PATH.
 function resolveHookCommand(name: string): string {
-  // Prefer absolute path next to this CLI binary (works regardless of PATH).
-  // Falls back to bare name if we can't locate ourselves.
-  const candidates = [
-    path.join(path.dirname(process.argv[1] || ""), name),
-    path.join(__dirname, "..", "bin", name + ".js"),
-  ];
-  for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
-  }
-  return name;
+  return hookCommand(name);
 }
 
 function settingsPath(scope: "global" | "project"): string {
@@ -611,42 +751,13 @@ function writeSettingsAtomic(p: string, settings: any): void {
   fs.renameSync(tmp, p);
 }
 
-function hookEntryExists(settings: any, event: string, binName: string): boolean {
-  const events = settings?.hooks?.[event];
-  if (!Array.isArray(events)) return false;
-  for (const group of events) {
-    const groupHooks = group?.hooks;
-    if (!Array.isArray(groupHooks)) continue;
-    for (const h of groupHooks) {
-      if (typeof h?.command === "string" && h.command.endsWith(binName)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function appendHookEntry(
-  settings: any,
-  event: string,
-  command: string,
-  timeout: number
-): void {
-  if (!settings.hooks) settings.hooks = {};
-  if (!Array.isArray(settings.hooks[event])) settings.hooks[event] = [];
-  settings.hooks[event].push({
-    matcher: "",
-    hooks: [{ type: "command", command, timeout }],
-  });
-}
-
 function removeHookEntries(settings: any, event: string, binName: string): number {
   if (!Array.isArray(settings?.hooks?.[event])) return 0;
   let removed = 0;
   const filtered: any[] = [];
   for (const group of settings.hooks[event]) {
     const remaining = (group?.hooks || []).filter(
-      (h: any) => !(typeof h?.command === "string" && h.command.endsWith(binName))
+      (h: any) => !isOurHookCommand(h?.command, binName)
     );
     if (remaining.length !== (group?.hooks || []).length) {
       removed += (group?.hooks?.length || 0) - remaining.length;
@@ -688,22 +799,8 @@ function installHooks(scope: "global" | "project", uninstall: boolean): void {
     return;
   }
 
-  let stopAction: "added" | "skipped";
-  let promptAction: "added" | "skipped";
-
-  if (hookEntryExists(settings, "Stop", STOP_HOOK_BIN)) {
-    stopAction = "skipped";
-  } else {
-    appendHookEntry(settings, "Stop", stopCmd, 10);
-    stopAction = "added";
-  }
-
-  if (hookEntryExists(settings, "UserPromptSubmit", PROMPT_HOOK_BIN)) {
-    promptAction = "skipped";
-  } else {
-    appendHookEntry(settings, "UserPromptSubmit", promptCmd, 5);
-    promptAction = "added";
-  }
+  const stopAction = upsertHook(settings, "Stop", STOP_HOOK_BIN, stopCmd, 10);
+  const promptAction = upsertHook(settings, "UserPromptSubmit", PROMPT_HOOK_BIN, promptCmd, 5);
 
   if (stopAction === "skipped" && promptAction === "skipped") {
     console.log(`  ClaudeLink hooks already installed in ${p}. Nothing to do.`);
@@ -1342,6 +1439,15 @@ switch (command) {
   case "status":
     showStatus();
     break;
+  case "doctor": {
+    const { runDoctor, defaultDoctorEnv } = require("./doctor.js");
+    const { checks, ok } = runDoctor(defaultDoctorEnv());
+    const mark: Record<string, string> = { ok: "ok  ", warn: "WARN", fail: "FAIL" };
+    for (const c of checks) console.log(`  [${mark[c.level]}] ${c.label}: ${c.detail}`);
+    console.log(ok ? "\n  No problems that stop ClaudeLink from starting.\n" : "\n  Fix the FAIL lines above, then open a new terminal.\n");
+    if (!ok) process.exitCode = 1;
+    break;
+  }
   case "ui":
     uiCommand(args.includes("--stop") || args.includes("stop"));
     break;

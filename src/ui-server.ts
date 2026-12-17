@@ -51,6 +51,7 @@ import { buildPromptClearText } from "./prompt-clear.js";
 import { QUOTA_PATH, quotaFreshness, proxyIsRunning } from "./usage-proxy.js";
 import { isAgentAlive } from "./liveness.js";
 import { notifyAsync } from "./osascript.js";
+import { isServerCommandLine } from "./launch-paths.js";
 
 // /api/state waits at most this long for one agent's transcript read. A slower
 // read keeps going in the background (bounded by its own limit) and warms the
@@ -146,8 +147,8 @@ function listClaudelinkServers(): ServerProc[] {
   }
   const rows: ServerProc[] = [];
   for (const line of out.split("\n")) {
-    if (!line.includes("claudelink-server")) continue;
-    if (line.includes("grep ") && line.includes("claudelink-server")) continue;
+    if (!isServerCommandLine(line)) continue;
+    if (line.includes("grep ")) continue;
     const trimmed = line.trim();
     const match = trimmed.match(/^(\d+)\s+(\S+)\s+(\S+)\s+(.+)$/);
     if (!match) continue;
@@ -168,7 +169,7 @@ function isClaudelinkServerPid(pid: number): boolean {
       encoding: "utf8",
       timeout: 5000,
     });
-    return out.includes("claudelink-server");
+    return isServerCommandLine(out);
   } catch {
     return false;
   }

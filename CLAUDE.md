@@ -69,7 +69,7 @@ First `claudelink-server` to boot in any terminal calls `launchUIIfNeeded()`. Th
 npm run build && npm install -g .
 
 # kill running servers so the next Claude Code session picks up the new code
-ps aux | grep claudelink-server | grep -v grep | awk '{print $2}' | xargs kill
+ps aux | grep -E 'claudelink-server|claudelink[^ ]*/bin/server\.js' | grep -v grep | awk '{print $2}' | xargs kill
 
 # verify
 node dist/ui-bin.js 7878 &  # or start any Claude Code session

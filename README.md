@@ -276,6 +276,9 @@ Within a minute the reviewer's reply lands in terminal 2, the developer acts on 
 ## Installation
 
 ### 1. Install the package
+
+ClaudeLink needs Node.js 20 or later. If you just installed Node (for example with nvm), open a new terminal window or tab first: terminals opened before the install cannot find `node`.
+
 ```bash
 npm install -g claudelink --allow-scripts=better-sqlite3
 ```
@@ -287,19 +290,23 @@ npm install -g claudelink --allow-scripts=better-sqlite3
 npm install -g claudelink@latest --allow-scripts=better-sqlite3
 ```
 
-**Using nvm or another Node version manager?** Global packages are installed per Node version. After you install or switch to a new Node version, run the install command again under it, or your AI client may fail to start ClaudeLink or pick up an older copy elsewhere on your `PATH`.
+**Using nvm or another Node version manager?** Global packages are installed per Node version. After you install or switch to a new Node version, run the install command again under it, then run `claudelink init --global` (and `claudelink install-hooks --global` if you use the hooks) again. Global setup records the full path of the Node it ran under, so your AI client can start ClaudeLink from any terminal; after a Node switch that path changes. `claudelink doctor` tells you when it is out of date.
 
 ### 2. Add to your AI client
 
 **Claude Code (global, recommended):**
 ```bash
-claude mcp add --scope user claudelink -- claudelink-server
+claudelink init --global
+# Registers ClaudeLink with Claude Code using the full path of Node, so it
+# starts from any terminal. Writes ~/.claude/CLAUDE.md instructions.
 ```
+Manual alternative: `claude mcp add --scope user claudelink -- claudelink-server` works only when Claude Code is started from a terminal that has Node on its `PATH`.
 
 **Codex CLI (global):**
 ```bash
-codex mcp add claudelink -- claudelink-server
-# or: claudelink init --codex --global
+claudelink init --codex --global
+# Adds (or updates) [mcp_servers.claudelink] in ~/.codex/config.toml with the
+# full path of Node; your per-tool settings there are kept.
 ```
 
 **Gemini CLI (global):**
@@ -836,10 +843,10 @@ Each CLI has its own MCP config file format. ClaudeLink writes the right one for
 
 | CLI | Config file | Schema |
 |---|---|---|
-| Claude Code | `.mcp.json` (project) / `~/.claude.json` (global) | `{ "mcpServers": { "claudelink": { "command": "claudelink-server" } } }` |
-| Codex CLI | `~/.codex/config.toml` | `[mcp_servers.claudelink]` with `command = "claudelink-server"` |
-| Gemini CLI | `.gemini/settings.json` (project) / `~/.gemini/settings.json` (global) | `{ "mcpServers": { "claudelink": { "command": "claudelink-server" } } }` |
-| Goose | `~/.config/goose/config.yaml` | `extensions: { claudelink: { cmd: claudelink-server, type: stdio, ... } }` |
+| Claude Code | `.mcp.json` (project) / `~/.claude.json` (global) | project: `"command": "claudelink-server"`; global: `"command": "<path to node>", "args": ["<path to claudelink>/bin/server.js"]` |
+| Codex CLI | `~/.codex/config.toml` | `[mcp_servers.claudelink]` with `command = "<path to node>"` and `args = ["<path to claudelink>/bin/server.js"]` |
+| Gemini CLI | `.gemini/settings.json` (project) / `~/.gemini/settings.json` (global) | project: `"command": "claudelink-server"`; global: Node path plus `args` with the server script, as for Claude Code |
+| Goose | `~/.config/goose/config.yaml` | `extensions: { claudelink: { cmd: "<path to node>", args: ["<path to claudelink>/bin/server.js"], type: stdio, ... } }` |
 
 ---
 
@@ -870,11 +877,12 @@ Each CLI has its own MCP config file format. ClaudeLink writes the right one for
 
 ### ClaudeLink won't connect, or the server exits right after starting
 
-Almost always one of three things:
+Run `claudelink doctor` first. It checks Node, the SQLite addon, each AI client's ClaudeLink entry and the hooks, and says what to fix. The usual causes:
 
 1. **The SQLite addon was never built.** npm 12 (and npm 11.19 or later in some setups) skips install scripts unless you allow them. The server log says so and prints the fix. Reinstall with `npm install -g claudelink --allow-scripts=better-sqlite3`, then reconnect the server in your client (in Claude Code: `/mcp`, select **claudelink**, **Reconnect**).
 2. **You switched Node versions.** With nvm, each Node version has its own global packages, so the new one may have no ClaudeLink at all. Run the install command under the new version.
 3. **An older copy is being found first.** `which -a claudelink-server` lists every copy on your `PATH`. Remove any you don't want with `npm uninstall -g claudelink` run under that copy's npm.
+4. **`ENOENT: Executable not found in $PATH: claudelink-server`** (or `env: node: No such file or directory`). Your AI client was started from a terminal that was opened before Node was installed, so that terminal has no `node` on its `PATH`. Open a new terminal window or tab and start the client there (restarting the client in the old tab is not enough), or run `source ~/.zshrc` in the old one. To make it work from any terminal, run `claudelink init --global` and `claudelink install-hooks --global` again with this version: they now record the full path of Node.
 
 Check what is installed with `npm ls -g claudelink`.
 
