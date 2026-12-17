@@ -5,7 +5,7 @@
 // their contract (abandoned -> "unknown", busy -> "fail"). Also pins the
 // Recovery Watcher read gate and the batched-read parser.
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,6 +17,13 @@ import { PassThrough } from "node:stream";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "claudelink-osa-"));
 fs.mkdirSync(path.join(home, ".claudelink"), { recursive: true });
 process.env.HOME = home;
+
+// The runner's time-limit timers are unref'd on purpose (they must never keep
+// the Command Center alive), and the fake child processes below hold nothing
+// open. Node 20 and 22 cancel a test whose event loop drains while it awaits,
+// so keep the loop alive for the length of this file.
+const keepAlive = setInterval(() => {}, 1000);
+after(() => clearInterval(keepAlive));
 
 type Fake = EventEmitter & {
   stdout: PassThrough;
