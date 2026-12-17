@@ -354,3 +354,12 @@ test("Codex config: a Windows entry ClaudeLink wrote is recognised as ours", () 
   assert.equal(r.refused, undefined);
   assert.ok(r.changed);
 });
+
+test("this installation's own scripts are recognised whatever the folder is called", () => {
+  // CI and git clones may use any folder name; the doctor and the installer
+  // must still see their own hook and server entries as ours.
+  const own = hookCommand("claudelink-stop-hook");
+  assert.ok(isOurHookCommand(own, "claudelink-stop-hook"));
+  assert.ok(isReplaceableClaudeEntry({ command: "/x/node", args: [binScriptPath("claudelink-server")] }));
+  assert.ok(!isOurHookCommand("'/x/node' '/elsewhere/bin/stop-hook.js'", "claudelink-stop-hook"));
+});

@@ -111,6 +111,9 @@ export function isOurHookCommand(command: unknown, binName: string): boolean {
   if (command.endsWith(binName)) return true;
   const file = BIN_SCRIPTS[binName];
   if (!file) return false;
+  // This installation's own script, whatever its folder is called (a git
+  // checkout need not be named "claudelink").
+  if (parseQuotedCommand(command.trim())?.includes(binScriptPath(binName))) return true;
   return ourScriptPattern(file).test(command.trim());
 }
 
@@ -220,7 +223,8 @@ export function rewriteCodexToml(
     ours.push(l);
   }
   const launchText = ours.join("\n");
-  if (ours.length > 0 && !launchText.includes(BARE_SERVER_COMMAND) && !/claudelink[^\\/'"]*[\\/]+bin[\\/]+server\.js/i.test(launchText)) {
+  const ownScript = JSON.stringify(binScriptPath(BARE_SERVER_COMMAND)).slice(1, -1);
+  if (ours.length > 0 && !launchText.includes(BARE_SERVER_COMMAND) && !launchText.includes(ownScript) && !/claudelink[^\\/'"]*[\\/]+bin[\\/]+server\.js/i.test(launchText)) {
     return { refused: "the entry runs a command ClaudeLink did not write" };
   }
   const kept = body.filter((l) => !/^\s*(command|args)\s*=/.test(l));
@@ -255,7 +259,7 @@ export function isReplaceableClaudeEntry(entry: any): boolean {
     Array.isArray(entry.args) &&
     entry.args.length === 1 &&
     typeof entry.args[0] === "string" &&
-    ourScriptPattern("server.js").test(entry.args[0])
+    (entry.args[0] === binScriptPath(BARE_SERVER_COMMAND) || ourScriptPattern("server.js").test(entry.args[0]))
   );
 }
 
